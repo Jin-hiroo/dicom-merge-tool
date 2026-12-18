@@ -638,6 +638,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.series_panel.refresh()
         self.statusBar().showMessage(
             f"読込完了: {volume.name} — {human(volume.nbytes)}")
+        # 一覧の描き直しは選択が変わらない限り selection_changed を出さない。
+        # プレビュー中に選んでいた行が読み終わったら、ここで表示を始める。
+        index = self.series_panel.list.currentRow()
+        if self.series_panel.entry(index) is entry:
+            self.on_selection_changed(index)
+        # 実行終了の通知 (on_busy_changed) はボリュームを受け取る前に来るので、
+        # 読込済みになった状態でボタンの可否を取り直す
+        self._update_actions()
         if self.series_panel.by_role(ROLE_FIXED) is None:
             entry.role = ROLE_FIXED
             self.series_panel.refresh()
@@ -657,6 +665,14 @@ class MainWindow(QtWidgets.QMainWindow):
         if role:
             self._meshes.pop(role, None)
             self.viewer3d.remove_surface(role)
+        # 隠れているモードの面 (位置合わせに戻ったあとのプレビューなど) も、
+        # このシリーズから作ったものは捨てる。ボリュームと作業ファイルを
+        # 掴んだままにしないため。
+        if entry.volume is not None:
+            for key, mesh in list(self._meshes.items()):
+                if mesh.get("source") is entry.volume:
+                    self._meshes.pop(key, None)
+                    self.viewer3d.remove_surface(key)
         if self.preview_mode:
             self._request_preview(self.series_panel.current_entry())
         elif role:
@@ -733,6 +749,11 @@ class MainWindow(QtWidgets.QMainWindow):
         entry = self.series_panel.entry(row)
         if entry is None or not entry.loaded:
             return
+        if entry is self._preview_entry and (
+                self.runner.busy or self._mesh_is_current(PREVIEW_KEY, entry)):
+            # もう表示中か、いま作っている最中。作り直すと実行中の処理を
+            # 中断して最初からやり直すことになる。
+            return
         if getattr(self, "_preview_timer", None) is None:
             self._preview_timer = QtCore.QTimer(self)
             self._preview_timer.setSingleShot(True)
@@ -756,6 +777,13 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._pending_preview = None
         self._set_preview_entry(entry)
+        if self._mesh_is_current(PREVIEW_KEY, entry):
+            # 同じシリーズを同じ条件で作った面がもう出ている (モードの往復、
+            # 削除後の選び直しなど)。作り直さず、色と表示だけ合わせる。
+            self._reuse_mesh(PREVIEW_KEY, entry)
+            self._focus_preview_when_ready = True
+            self._after_previews()
+            return
         self._start_preview_mesh(entry)
 
     def _start_preview_mesh(self, entry):
@@ -768,6 +796,33 @@ class MainWindow(QtWidgets.QMainWindow):
         # プレビューは連打されうるので「処理中です」モーダルは出さない
         self._start(worker, self._on_mesh_done,
                     f"プレビューを生成中… {entry.title}", quiet=True)
+
+    def _mesh_params(self) -> tuple:
+        sp = self.segment_panel
+        return MeshWorker.params_of(sp.threshold, sp.use_largest_component,
+                                    sp.min_island_voxels)
+
+    def _mesh_is_current(self, key: str, entry) -> bool:
+        """その表示キーに、同じボリュームを今の条件で作った面がもう出ているか。
+
+        メッシュの形はボリュームとセグメント条件 (閾値、最大連結成分、
+        小島除去) だけで決まる。どちらも同じなら作り直しても同じ面になる。
+        """
+        mesh = self._meshes.get(key)
+        return (mesh is not None and entry is not None
+                and entry.volume is not None
+                and mesh.get("source") is entry.volume
+                and mesh.get("params") == self._mesh_params()
+                and self.viewer3d.has(key))
+
+    def _reuse_mesh(self, key: str, entry):
+        """作り直しを省いた面に、今の色と表示状態を当て直す。"""
+        self.viewer3d.set_color(key, color_for_key(entry, key))
+        if key == PREVIEW_KEY:
+            self.viewer3d.set_visible(PREVIEW_KEY, self.preview_mode)
+        else:
+            self.viewer3d.set_visible(
+                key, not self.preview_mode and self._show(key))
 
     def on_series_color_changed(self, index: int):
         """表示色だけの変更。
@@ -839,6 +894,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if entry is None or not entry.loaded:
             self._next_mesh()
             return
+        if self._mesh_is_current(key, entry):
+            # 例: Moving を差し替えただけなら Fixed は作り直さない
+            self._reuse_mesh(key, entry)
+            self._next_mesh()
+            return
         self._pending_role = key
         worker = MeshWorker(
             key, entry.volume, self.segment_panel.threshold,
@@ -878,11 +938,16 @@ class MainWindow(QtWidgets.QMainWindow):
     def _after_previews(self):
         # 単体プレビューを点けた直後は、そこへカメラを寄せて確実に見えるようにする
         # (別々に撮った CT は患者座標上で遠く離れていることがある)
-        if getattr(self, "_focus_preview_when_ready", False):
-            self._focus_preview_when_ready = False
+        focus = getattr(self, "_focus_preview_when_ready", False)
+        self._focus_preview_when_ready = False
+        # プレビュー中は、再セグメントで作り直した (または作り直しを省いた)
+        # ときも 2D とステータスを単体表示に合わせる。カメラを寄せるのは
+        # シリーズを選んで表示を始めたときだけ。
+        if self.preview_mode:
             entry = self._preview_entry
-            # CT は体軸に長いので、正面 (A) から見ないと形が読めない
-            self.viewer3d.focus_on(PREVIEW_KEY, view="前 (A)")
+            if focus:
+                # CT は体軸に長いので、正面 (A) から見ないと形が読めない
+                self.viewer3d.focus_on(PREVIEW_KEY, view="前 (A)")
             # 2D も単体表示にする (moving=None で重ね合わせなしになる)
             self.viewer2d.set_volumes(
                 self._meshes.get(PREVIEW_KEY, {}).get("preview_volume"),
@@ -891,7 +956,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 n = self._meshes.get(PREVIEW_KEY, {}).get("poly")
                 self.statusBar().showMessage(
                     f"プレビュー: {entry.title}"
-                    + (f" — {n.GetNumberOfPolys():,} 三角形" if n else ""))
+                    + (f" ({n.GetNumberOfPolys():,} 三角形)" if n else ""))
             self._update_actions()
             return
 
