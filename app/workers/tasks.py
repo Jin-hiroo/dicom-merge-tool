@@ -54,6 +54,11 @@ class MeshWorker(Worker):
         self.min_island_voxels = int(min_island_voxels)
         self.scratch_dir = scratch_dir
 
+    @staticmethod
+    def params_of(threshold, largest_component, min_island_voxels) -> tuple:
+        """メッシュの形を決める条件。同じ入力と同じ条件なら結果も同じになる。"""
+        return (float(threshold), bool(largest_component), int(min_island_voxels))
+
     def run_task(self):
         vol = self.volume
         if segment.needs_mask(self.largest_component, self.min_island_voxels):
@@ -79,7 +84,11 @@ class MeshWorker(Worker):
         if self.is_cancelled():
             return None
         return {"role": self.role, "poly": poly, "volume": vol,
-                "preview_volume": small, "factor": factor}
+                "preview_volume": small, "factor": factor,
+                # 作り直しが要るかを UI 側で判断するための控え
+                "source": self.volume,
+                "params": self.params_of(self.threshold, self.largest_component,
+                                         self.min_island_voxels)}
 
 
 class MergeWorker(Worker):

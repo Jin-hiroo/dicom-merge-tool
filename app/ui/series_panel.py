@@ -111,6 +111,9 @@ class SeriesEntry:
         return ""
 
 
+_UNSET = object()
+
+
 class SeriesPanel(QtWidgets.QGroupBox):
     add_folder_requested = QtCore.pyqtSignal()
     load_requested = QtCore.pyqtSignal(int)         # entry index
@@ -123,6 +126,10 @@ class SeriesPanel(QtWidgets.QGroupBox):
         super().__init__("シリーズ", parent)
         self.entries: list[SeriesEntry] = []
         self._preview_entry = None   # プレビューモードで表示中の行
+        self._refreshing = False     # refresh() の中で行を選び直している間
+        # 一覧を変えたあとの refresh() で「選択が変わったか」を比べる相手。
+        # 行を抜いたあとでは currentRow が別のシリーズを指すので、抜く前に控える。
+        self._selected_before = _UNSET
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(6)
@@ -192,6 +199,7 @@ class SeriesPanel(QtWidgets.QGroupBox):
 
     def remove_entry(self, index: int):
         if 0 <= index < len(self.entries):
+            self._selected_before = self.current_entry()
             self.entries.pop(index)
             self.refresh()
 
@@ -222,6 +230,26 @@ class SeriesPanel(QtWidgets.QGroupBox):
 
     def refresh(self):
         row = self.list.currentRow()
+        before = self._selected_before
+        self._selected_before = _UNSET
+        if before is _UNSET:
+            before = self.current_entry()
+        self._refreshing = True
+        try:
+            self._rebuild_list(row)
+        finally:
+            self._refreshing = False
+        # 色や役割を変えただけの描き直しでは選択は変わっていない。そこで
+        # selection_changed を出すと、プレビュー中は同じシリーズのメッシュ化
+        # (不要領域の除去を含む重い処理) がもう一度走ってしまう。
+        # 選ばれているシリーズが本当に変わったときだけ知らせる。
+        current = self.list.currentRow()
+        if self.entry(current) is before:
+            self._update_selection_info(current)
+        else:
+            self._on_selection(current)
+
+    def _rebuild_list(self, row: int):
         self.list.blockSignals(True)
         self.list.clear()
         for e in self.entries:
@@ -237,7 +265,6 @@ class SeriesPanel(QtWidgets.QGroupBox):
             self.list.setCurrentRow(row)
         elif self.list.count():
             self.list.setCurrentRow(0)
-        self._on_selection(self.list.currentRow())
 
     # ------------------------------------------------------------------
     def _assign(self, role: str):
@@ -302,10 +329,15 @@ class SeriesPanel(QtWidgets.QGroupBox):
         self.color_changed.emit(row)
 
     def _on_selection(self, row: int):
+        self._update_selection_info(row)
+        if self._refreshing:
+            return      # refresh() が最後に、変わったときだけ知らせる
+        self.selection_changed.emit(row)
+
+    def _update_selection_info(self, row: int):
         entry = self.entry(row)
         self.detail.setText(entry.detail() if entry else "—")
         self._refresh_buttons()
-        self.selection_changed.emit(row)
 
     def set_mode(self, preview_mode: bool):
         """プレビューモードでは役割の割り当ては使わないので畳む。"""
