@@ -1,4 +1,5 @@
 """DICOM 書き出しの検証 (中核は読み戻してジオメトリと HU が完全に一致すること)。"""
+import dataclasses
 import itertools
 import re
 
@@ -87,6 +88,35 @@ def test_cancel_removes_partial_files(merged, tmp_path):
     assert export_dicom.export_volume_to_dicom(
         merged, out, cancel_cb=lambda: next(calls) >= 3) is None
     assert list(out.glob("*.dcm")) == []
+
+
+def test_cancel_while_draining(merged, tmp_path):
+    """最後のスライスを渡した後の中断でも None を返し、書いたファイルを消すこと。"""
+    seen, out = [], tmp_path / "late"
+    assert export_dicom.export_volume_to_dicom(
+        merged, out, progress_cb=lambda p, _: seen.append(p),
+        cancel_cb=lambda: 100 in seen) is None
+    assert list(out.glob("*.dcm")) == []
+
+
+def test_failure_keeps_existing_files(merged, tmp_path, monkeypatch):
+    """書き出しに失敗しても、この呼び出しが開いていない既存ファイルは消さないこと。"""
+    old = {tmp_path / n: n.encode() for n in ("IM00001.dcm", "IM00002.dcm", "keep.txt")}
+    for p, data in old.items():
+        p.write_bytes(data)
+    monkeypatch.setattr(export_dicom, "_stored_pixels", lambda *_: 1 / 0)    # 画素の変換で失敗
+    with pytest.raises(ZeroDivisionError):
+        export_dicom.export_volume_to_dicom(merged, tmp_path)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == old
+
+
+def test_non_contiguous_volume(volumes, tmp_path, scratch):
+    """転置などで C 連続でないボリュームも、元と同じ値で書き出せること。"""
+    va = volumes[0]
+    vol = dataclasses.replace(va, array=np.asarray(va.array).transpose(0, 2, 1), path=None)
+    export_dicom.export_volume_to_dicom(vol, tmp_path / "t")
+    back = export_dicom.read_back_volume(tmp_path / "t", scratch)
+    assert np.array_equal(np.asarray(back.array), vol.array)
 
 
 def test_folder_naming(merged, volumes, tmp_path):

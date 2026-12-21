@@ -173,12 +173,13 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
 
     # 画素の変換とファイル書き込みは GIL を手放すのでスレッドに回す
     paths: list[Path] = []
+    created: set = set()        # 消してよいのは、この呼び出しで開いたファイルだけ
     pending: deque = deque()
     with ThreadPoolExecutor(_WRITERS) as pool:
         try:
             for k in range(nz):
                 if cancel_cb and cancel_cb():
-                    _abandon(pending, paths)
+                    _abandon(pending, created)
                     return None
                 if progress_cb and (k % 5 == 0 or k == nz - 1):
                     progress_cb(int((k + 1) / nz * 100),
@@ -196,13 +197,19 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
                     + fmeta + _fill(parts, ds))
                 paths.append(out_dir / f"IM{k + 1:05d}.dcm")
                 pending.append(pool.submit(_write_slice, paths[-1], head,
-                                           volume.array[k], threshold))
+                                           volume.array[k], threshold, created))
                 while len(pending) > 2 * _WRITERS:
                     pending.popleft().result()
-            while pending:
+            while True:
+                # 書き終わるまで (成功を返す前も) 中断を見る。中断なら取り消して None を返す
+                if cancel_cb and cancel_cb():
+                    _abandon(pending, created)
+                    return None
+                if not pending:
+                    break
                 pending.popleft().result()
         except Exception:
-            _abandon(pending, paths)
+            _abandon(pending, created)
             raise
 
     if progress_cb:
@@ -237,9 +244,11 @@ def _fill(parts, ds) -> bytes:
     return b"".join(p if isinstance(p, bytes) else _encode(ds[p]) for p in parts)
 
 
-def _write_slice(path: Path, head: bytes, hu_slice, threshold) -> None:
-    pixels = _stored_pixels(hu_slice, threshold)
+def _write_slice(path: Path, head: bytes, hu_slice, threshold, created: set) -> None:
+    # 連続でないボリューム (転置など) も tobytes() と同じ C 順で書く
+    pixels = np.ascontiguousarray(_stored_pixels(hu_slice, threshold))
     with open(path, "wb") as f:
+        created.add(path)
         f.write(head)
         f.write(pixels)
 
@@ -260,7 +269,7 @@ def _stored_pixels(hu_slice, threshold) -> np.ndarray:
 
 
 def _abandon(pending, paths) -> None:
-    """書きかけを止め、書き終わるのを待ってから全部消す。"""
+    """書きかけを止め、書き終わるのを待ってから paths を消す。"""
     for f in pending:
         f.cancel()
     wait(pending)

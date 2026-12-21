@@ -35,6 +35,10 @@ _TEXT_FIELDS = {
 _READ_THREADS = 4
 
 
+class _Cancelled(Exception):
+    """load_series の中断 (後片付けを例外と同じ道で行う)。"""
+
+
 @dataclass
 class SeriesInfo:
     """ピクセルを読まずにヘッダだけで作るシリーズの要約。"""
@@ -166,7 +170,7 @@ def load_series(info: SeriesInfo, scratch_dir=None,
         raise ValueError("シリーズにスライスがありません")
 
     arr, path = new_memmap((nz, ny, nx), scratch_dir, prefix="series")
-    cancelled = False
+    jobs: list = []
     try:
         # 読み込みはスレッドに任せ、進捗とキャンセルはこのスレッドで順に見る
         with ThreadPoolExecutor(_READ_THREADS) as pool:
@@ -174,9 +178,8 @@ def load_series(info: SeriesInfo, scratch_dir=None,
                     for k, (_, f) in enumerate(info.files)]
             try:
                 for k, job in enumerate(jobs):
-                    cancelled = bool(cancel_cb and cancel_cb())
-                    if cancelled:
-                        break
+                    if cancel_cb and cancel_cb():
+                        raise _Cancelled
                     if progress_cb and (k % 5 == 0 or k == nz - 1):
                         progress_cb(int((k + 1) / nz * 100),
                                     f"{info.description or 'シリーズ'} を読込中… {k + 1}/{nz}")
@@ -184,16 +187,16 @@ def load_series(info: SeriesInfo, scratch_dir=None,
             finally:
                 for job in jobs:        # 中断・失敗時は残りを読まない
                     job.cancel()
-        if cancelled:
-            del arr
-            Path(path).unlink(missing_ok=True)
-            return None
         arr.flush()
     except Exception as exc:
-        # 読み込みスレッドのフレームが memmap を握ったままだと消せない (Windows)
-        traceback.clear_frames(exc.__traceback__)
+        # 失敗した読み込みのフレームが memmap のビューを握ったままだと消せない (Windows)
+        for e in [exc] + [j.exception() for j in jobs if j.done() and not j.cancelled()]:
+            if e is not None:
+                traceback.clear_frames(e.__traceback__)
         del arr
         Path(path).unlink(missing_ok=True)
+        if isinstance(exc, _Cancelled):
+            return None
         raise
 
     direction = np.stack([np.array(info.row_cosine, float),
@@ -212,15 +215,18 @@ def load_series(info: SeriesInfo, scratch_dir=None,
 
 
 def _pixels(ds, ny: int, nx: int) -> np.ndarray:
-    """ds.pixel_array と同じ値。非圧縮 16bit 1 フレームはバッファを直接読む (速い)。"""
+    """ds.pixel_array と同じ値。非圧縮 16bit 1 フレームで pydicom が検証する要素が揃って
+    正しいときだけバッファを直接読む (速い)。それ以外は pixel_array に任せる (欠ければ例外)。"""
     ts = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
     if (ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian) and "PixelData" in ds
-            and ds.get("SamplesPerPixel", 1) == 1 and ds.get("BitsAllocated") == 16
-            and int(ds.get("NumberOfFrames") or 1) == 1
+            and ds.get("SamplesPerPixel") == 1 and ds.get("BitsAllocated") == 16
+            and ds.get("BitsStored") in range(1, 17) and ds.get("PixelRepresentation") in (0, 1)
+            and ds.get("PhotometricInterpretation") in ("MONOCHROME1", "MONOCHROME2")
+            and ds.get("NumberOfFrames", 1) == 1
             and (ds.get("Rows"), ds.get("Columns")) == (ny, nx)
             and len(ds.PixelData) == ny * nx * 2):
-        px = np.frombuffer(ds.PixelData, "<i2" if ds.get("PixelRepresentation") else "<u2")
-        shift = 16 - int(ds.get("BitsStored") or 16)
+        px = np.frombuffer(ds.PixelData, "<i2" if ds.PixelRepresentation else "<u2")
+        shift = 16 - int(ds.BitsStored)
         if shift:   # pydicom と同じく、使っていない上位ビットを捨てる (符号付きは符号拡張)
             px = np.right_shift(np.left_shift(px, shift), shift)
         return px.reshape(ny, nx)
