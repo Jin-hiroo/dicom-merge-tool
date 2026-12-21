@@ -271,8 +271,19 @@ def _read_hu_slice(path, ny, nx, out: np.ndarray) -> None:
             and px.dtype.kind in "iu" and px.dtype.itemsize <= 2):
         # 16bit 整数 + 整数 intercept は float32 でも誤差なく表せるので、
         # 整数のまま計算しても float32 経由と同じ値になる (そして速い)
+        c = int(intercept)
+        if px.dtype.itemsize == 2 and out.dtype == np.int16:
+            info = np.iinfo(px.dtype)
+            lo = max(config.HU_MIN - c, info.min)
+            hi = min(config.HU_MAX - c, info.max)
+            if lo <= hi:
+                # 先に格納値で切れば足した結果は int16 に収まるので、
+                # 16bit の折り返し加算でそのまま正しい値になる
+                np.add(np.clip(px, lo, hi).view(np.uint16), np.uint16(c & 0xFFFF),
+                       out=out.view(np.uint16))
+                return
         hu = px.astype(np.int32)
-        hu += int(intercept)
+        hu += c
     else:
         hu = px.astype(np.float32) * slope + intercept
     out[...] = np.clip(hu, config.HU_MIN, config.HU_MAX, out=hu)
