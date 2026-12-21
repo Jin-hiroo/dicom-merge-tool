@@ -72,12 +72,17 @@ class Volume:
         out = np.empty((cz, cy, cx), dtype=np.int16)
 
         def bin_slab(z0):
-            # 整数で合計してから float32 で割る (float32 の平均と同じ値になる)
             z1 = min(z0 + step, cz)
             blk = self.array[z0 * f:z1 * f, :cy * f, :cx * f]
-            nzs = min(f, blk.shape[0])      # nz < f のときだけ f 未満
-            s = _sum_every(_sum_every(_sum_every(blk, f, 0, nzs), f, 1), f, 2)
-            mean = s.astype(np.float32) / np.float32(nzs * f * f)
+            if f <= 8:
+                # f^3 * 32768 <= 2^24 なので float32 の和にも丸めがない。整数で合計して
+                # float32 で割れば元の float32 平均と同じ値 (int32 も桁あふれしない)
+                nzs = min(f, blk.shape[0])      # nz < f のときだけ f 未満
+                s = _sum_every(_sum_every(_sum_every(blk, f, 0, nzs), f, 1), f, 2)
+                mean = s.astype(np.float32) / np.float32(nzs * f * f)
+            else:   # 大きな factor は元と同じく 1 枚ずつ float32 で平均する
+                mean = [blk[i:i + f].astype(np.float32).reshape(-1, cy, f, cx, f)
+                        .mean(axis=(0, 2, 4)) for i in range(0, (z1 - z0) * f, f)]
             out[z0:z1] = np.clip(mean, config.HU_MIN, config.HU_MAX)
 
         # z スラブ単位で処理してメモリを抑える。numpy は GIL を外すのでスレッドで並べる

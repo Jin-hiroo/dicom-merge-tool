@@ -1,7 +1,10 @@
 """メモリ予算ガードの検証 (制約2)。"""
 import numpy as np
+import pytest
 
+from app import config
 from app.core import memory
+from app.core.volume import Volume
 
 
 def test_sizes_and_binning():
@@ -33,3 +36,20 @@ def test_preview_binning_keeps_volume_small(volumes):
     assert small.nbytes <= va.nbytes
     # ダウンサンプル後もワールド範囲がほぼ保たれること
     assert np.allclose(small.world_bounds(), va.world_bounds(), atol=max(small.spacing))
+
+
+@pytest.mark.parametrize("shape, f, fill", [
+    ((7, 9, 11), 2, None), ((10, 12, 9), 3, None), ((16, 16, 16), 8, None),
+    ((20, 19, 18), 9, None), ((5, 40, 40), 16, None), ((128,) * 3, 128, None),
+    ((128,) * 3, 128, 2000)])
+def test_downsample_matches_float_mean(shape, f, fill):
+    """元の float32 平均 (z ごと) と同じ値で、大きな factor でも桁あふれしないこと。"""
+    a = (np.full(shape, fill, np.int16) if fill is not None else
+         np.random.default_rng(f).integers(-32768, 32768, shape, dtype=np.int16))
+    cz, cy, cx = (max(n // f, 1) for n in shape)
+    want = np.stack([np.clip(a[z * f:(z + 1) * f, :cy * f, :cx * f].astype(np.float32)
+                             .reshape(-1, cy, f, cx, f).mean(axis=(0, 2, 4)),
+                             config.HU_MIN, config.HU_MAX).astype(np.int16)
+                     for z in range(cz)])
+    got = Volume(a, (1.0,) * 3, (0.0,) * 3, np.eye(3)).downsample(f).array
+    assert got.dtype == np.int16 and np.array_equal(got, want)
