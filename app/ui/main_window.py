@@ -2,10 +2,13 @@
 
 制約1 の実装箇所: 重い処理はすべて TaskRunner (QThread) に投げ、
 メインスレッドでは描画と行列更新しかしない。
+起動を速くするため、vtk / scipy / pydicom を読む core モジュールと
+ワーカーは使うときに import する。
 """
 from __future__ import annotations
 
 import datetime
+import functools
 import json
 import logging
 import os
@@ -16,9 +19,8 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from app import config
 from app.core import blend as blend_mod
-from app.core import resample
+from app.core import session
 from app.core.memory import human
-from app.core.metrics import SurfaceMetric
 from app.core.transform import initial_placement
 from app.ui.align_panel import AlignPanel
 from app.ui.merge_panel import MergePanel
@@ -30,10 +32,6 @@ from app.ui.series_panel import (PREVIEW_KEY, ROLE_FIXED, ROLE_MOVING,
 from app.ui.viewer2d import Viewer2D
 from app.ui.viewer3d import VIEW_DIRECTIONS, Viewer3D
 from app.workers.base import TaskRunner
-from app.core import export_dicom, session
-from app.workers.tasks import (DiceWorker, ExportDicomWorker, ExportWorker,
-                               LoadSessionWorker, LoadWorker, MergeWorker,
-                               MeshWorker, SaveSessionWorker, ScanWorker)
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +59,24 @@ QTabBar::tab:selected { background:#2b303b; }
 QSlider::groove:horizontal { height:4px; background:#2a2d35; border-radius:2px; }
 QSlider::handle:horizontal { background:#5b9bd5; width:13px; margin:-5px 0; border-radius:6px; }
 """
+NO_TARGET = ("書き出し対象がありません", "一覧でシリーズを選んでください。",
+             "書き出すシリーズを Fixed に設定してください。")
+
+
+def _batched(method):
+    """3D の描画と 2D の描き直しを、メソッドを抜けるときの 1 回ずつにまとめる。"""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.viewer3d.hold_render(), self.viewer2d.hold_refresh():
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+def _separator():
+    line = QtWidgets.QFrame()
+    line.setFrameShape(QtWidgets.QFrame.HLine)
+    line.setStyleSheet("color:#2a2d35;")
+    return line
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -70,16 +86,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self._size_to_screen()
 
         self.runner = TaskRunner(self)
-        self.metric: SurfaceMetric | None = None
+        self.metric = None
         self._pending_role: str | None = None
         self._mode = MODE_ALIGN
         self._camera_by_mode: dict = {}
         self._pending_preview = None          # 連打時に最後の要求だけ処理する
         self._preview_entry = None            # プレビュー中に表示しているシリーズ
-        # 表示キー -> {"poly","volume","preview_volume"}。
-        # キーは ROLE_FIXED / ROLE_MOVING / PREVIEW_KEY。
+        # 表示キー (ROLE_FIXED / ROLE_MOVING / PREVIEW_KEY) -> MeshWorker の結果
         self._meshes = {}
+        self._mesh_queue = []
+        self._focus_preview_when_ready = False
         self._last_grid = None
+        self._last_folder = ""
+        self._loading_index = -1
+        self._suspend_rebuild = False
+        self._metric_source = None            # (fixed の面, moving の面, metric)
+        self._metric_memo = None              # (metric, 行列, 結果)
+        self._preview_timer = QtCore.QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(self._fire_pending_preview)
 
         self._build_ui()
         self._build_menu()
@@ -93,34 +118,24 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(400, self._offer_autosave_restore)
 
     # ==================================================================
-    # メニュー
+    # UI 構築
     # ==================================================================
     def _build_menu(self):
-        bar = self.menuBar()
-        m = bar.addMenu("ファイル")
-
+        m = self.menuBar().addMenu("ファイル")
         act_save = m.addAction("セッションを保存…")
         act_save.setShortcut(QtGui.QKeySequence.Save)
         act_save.triggered.connect(self.on_save_session)
-
         act_open = m.addAction("セッションを開く…")
         act_open.setShortcut(QtGui.QKeySequence.Open)
         act_open.triggered.connect(self.on_open_session)
-
         self.act_restore = m.addAction("前回のセッションを復元")
         self.act_restore.triggered.connect(
             lambda: self._start_restore(session.AUTOSAVE_DIR))
-
         m.addSeparator()
-        act_clean = m.addAction("未使用の一時ファイルを削除")
-        act_clean.triggered.connect(self.on_cleanup_scratch)
+        m.addAction("未使用の一時ファイルを削除").triggered.connect(self.on_cleanup_scratch)
 
     def _size_to_screen(self):
-        """画面に収まるウィンドウサイズにする。
-
-        13 インチクラスの Retina では論理解像度が 1500x900 程度しかないため、
-        固定サイズだと右側パネルが画面外にはみ出す。
-        """
+        """画面に収まるウィンドウサイズにする (13 インチの Retina は 1500x900 程度)。"""
         screen = QtWidgets.QApplication.primaryScreen()
         if screen is None:
             self.resize(1440, 860)
@@ -130,9 +145,6 @@ class MainWindow(QtWidgets.QMainWindow):
                     min(1040, int(avail.height() * 0.94)))
         self.move(avail.left() + 8, avail.top() + 8)
 
-    # ==================================================================
-    # UI 構築
-    # ==================================================================
     def _build_ui(self):
         self.series_panel = SeriesPanel()
         self.segment_panel = SegmentPanel()
@@ -156,9 +168,7 @@ class MainWindow(QtWidgets.QMainWindow):
         center.setStretchFactor(0, 3)
         center.setStretchFactor(1, 2)
 
-        # --- 右: セグメント / 位置合わせ / 結合 ---------------------------
-        # セグメントと位置合わせはスクロール可能に。結合/書出しはワークフローの
-        # 終点なので、スクロールの外に固定して常に押せるようにしておく。
+        # --- 右: セグメント / 位置合わせはスクロール、結合/書出しは常に押せる下端 --
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
@@ -197,19 +207,12 @@ class MainWindow(QtWidgets.QMainWindow):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(0)
         rl.addWidget(main, 1)
-        rl.addWidget(self._separator())
+        rl.addWidget(_separator())
         rl.addWidget(self.progress)
         self.setCentralWidget(root)
 
         self.statusBar().showMessage(
             "DICOM フォルダを追加してください  —  " + config.DISCLAIMER.splitlines()[0])
-
-    @staticmethod
-    def _separator():
-        line = QtWidgets.QFrame()
-        line.setFrameShape(QtWidgets.QFrame.HLine)
-        line.setStyleSheet("color:#2a2d35;")
-        return line
 
     def _mode_tabs(self) -> QtWidgets.QWidget:
         self.mode_tabs = QtWidgets.QTabBar()
@@ -228,13 +231,11 @@ class MainWindow(QtWidgets.QMainWindow):
         row = QtWidgets.QHBoxLayout(bar)
         row.setContentsMargins(4, 2, 4, 2)
         row.setSpacing(4)
-
         for name in VIEW_DIRECTIONS:
             b = QtWidgets.QPushButton(name)
             b.setFixedWidth(58)
             b.clicked.connect(lambda _=False, n=name: self.viewer3d.set_view(n))
             row.addWidget(b)
-
         reset = QtWidgets.QPushButton("全体表示")
         reset.clicked.connect(self.viewer3d.reset_camera)
         row.addWidget(reset)
@@ -243,12 +244,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # 表示切替は位置合わせモード専用 (プレビューは 1 件だけなので不要)
         self.show_fixed = QtWidgets.QCheckBox("Fixed")
         self.show_moving = QtWidgets.QCheckBox("Moving")
-        for cb in (self.show_fixed, self.show_moving):
+        for cb, key in ((self.show_fixed, ROLE_FIXED), (self.show_moving, ROLE_MOVING)):
             cb.setChecked(True)
-        self.show_fixed.toggled.connect(
-            lambda v: self.viewer3d.set_visible(ROLE_FIXED, v))
-        self.show_moving.toggled.connect(
-            lambda v: self.viewer3d.set_visible(ROLE_MOVING, v))
+            cb.toggled.connect(lambda v, k=key: self.viewer3d.set_visible(k, v))
         row.addWidget(self.show_fixed)
         row.addSpacing(8)
         row.addWidget(self.show_moving)
@@ -281,32 +279,25 @@ class MainWindow(QtWidgets.QMainWindow):
         row.addWidget(self.clip_check)
         row.addWidget(self.clip_axis)
         row.addWidget(self.clip_slider)
-
         row.addStretch(1)
         return bar
 
-    # ==================================================================
-    # シグナル配線
-    # ==================================================================
     def _connect(self):
-        self.series_panel.add_folder_requested.connect(self.on_add_folder)
-        self.series_panel.load_requested.connect(self.on_load_series)
-        self.series_panel.roles_changed.connect(self.on_roles_changed)
-        self.series_panel.remove_requested.connect(self.on_remove_entry)
-        self.series_panel.selection_changed.connect(self.on_selection_changed)
-        self.series_panel.color_changed.connect(self.on_series_color_changed)
-
+        sp = self.series_panel
+        sp.add_folder_requested.connect(self.on_add_folder)
+        sp.load_requested.connect(self.on_load_series)
+        sp.roles_changed.connect(self.on_roles_changed)
+        sp.remove_requested.connect(self.on_remove_entry)
+        sp.selection_changed.connect(self.on_selection_changed)
+        sp.color_changed.connect(self.on_series_color_changed)
         self.segment_panel.apply_requested.connect(self.rebuild_previews)
         self.segment_panel.threshold_preview.connect(self.on_threshold_preview)
-
         self.align_panel.transform_changed.connect(self.on_transform_changed)
         self.align_panel.dice_requested.connect(self.on_dice)
         self.align_panel.init_mode.currentIndexChanged.connect(self.on_init_mode)
-
         self.merge_panel.merge_requested.connect(self.on_merge)
         self.merge_panel.export_requested.connect(self.on_export)
         self.merge_panel.export_dicom_requested.connect(self.on_export_dicom)
-
         self.runner.progress.connect(self.progress.update_progress)
         self.runner.failed.connect(self.on_failed)
         self.runner.busy_changed.connect(self.on_busy_changed)
@@ -327,22 +318,21 @@ class MainWindow(QtWidgets.QMainWindow):
                     lambda a=axis, s=sign, b=big: self._shortcut_nudge(a, s, b))
 
     def _shortcut_nudge(self, axis, sign, big):
-        if self.runner.busy or ROLE_MOVING not in self._meshes:
-            return
-        self.align_panel.nudge_by_key(axis, sign, big)
+        if not self.runner.busy and ROLE_MOVING in self._meshes:
+            self.align_panel.nudge_by_key(axis, sign, big)
 
     # ==================================================================
     # 設定の保存と復元
     # ==================================================================
     def _collect_settings(self) -> dict:
-        a = self.align_panel
+        a, sp, mp = self.align_panel, self.segment_panel, self.merge_panel
         return {
             "segment": {
-                "preset": self.segment_panel.preset.currentText(),
-                "threshold": self.segment_panel.threshold,
-                "largest_component": self.segment_panel.use_largest_component,
-                "island_enabled": self.segment_panel.island_enable.isChecked(),
-                "island_size": int(self.segment_panel.island_size.value()),
+                "preset": sp.preset.currentText(),
+                "threshold": sp.threshold,
+                "largest_component": sp.use_largest_component,
+                "island_enabled": sp.island_enable.isChecked(),
+                "island_size": int(sp.island_size.value()),
             },
             "align": {
                 **a.transform.values(),
@@ -353,45 +343,42 @@ class MainWindow(QtWidgets.QMainWindow):
                 "rotate_step": a.rotate_step.currentIndex(),
             },
             "merge": {
-                "blend": self.merge_panel.blend.currentText(),
-                "target_triangles": int(self.merge_panel.target_tris.value()),
-                "smooth": int(self.merge_panel.smooth.value()),
-                "fill_holes": self.merge_panel.fill_holes.isChecked(),
-                "high_quality": self.merge_panel.high_quality.isChecked(),
-                "dicom_description": self.merge_panel.dicom_description,
-                "dicom_threshold": self.merge_panel.dicom_apply_threshold,
+                "blend": mp.blend.currentText(),
+                "target_triangles": int(mp.target_tris.value()),
+                "smooth": int(mp.smooth.value()),
+                "fill_holes": mp.fill_holes.isChecked(),
+                "high_quality": mp.high_quality.isChecked(),
+                "dicom_description": mp.dicom_description,
+                "dicom_threshold": mp.dicom_apply_threshold,
             },
-            "last_folder": getattr(self, "_last_folder", ""),
+            "last_folder": self._last_folder,
         }
 
     def _apply_settings(self, d: dict, include_transform: bool = False):
         """設定を復元する。途中で再メッシュ化が走らないよう抑止しておく。
 
-        ``include_transform`` は位置合わせの 6 自由度まで戻すかどうか。
-        位置合わせは「特定の 2 シリーズに対する」値なので、セッション復元の
-        ときだけ戻す。起動時の環境設定として無条件に適用すると、別のデータを
-        読み込んだときに古い変換が黙って効いてしまう。
+        位置合わせの 6 自由度は「特定の 2 シリーズに対する」値なので、セッション
+        復元 (include_transform) のときだけ戻す。起動時の環境設定で戻すと、別の
+        データを読み込んだときに古い変換が黙って効いてしまう。
         """
         if not d:
             return
         self._suspend_rebuild = True
         try:
+            sp, mp, a = self.segment_panel, self.merge_panel, self.align_panel
             seg = d.get("segment", {})
             if seg:
                 if seg.get("preset"):
-                    self.segment_panel.preset.setCurrentText(seg["preset"])
+                    sp.preset.setCurrentText(seg["preset"])
                 if seg.get("threshold") is not None:
-                    self.segment_panel.set_threshold(int(seg["threshold"]))
-                self.segment_panel.largest_cc.setChecked(
-                    bool(seg.get("largest_component")))
-                self.segment_panel.island_enable.setChecked(
-                    bool(seg.get("island_enabled")))
+                    sp.set_threshold(int(seg["threshold"]))
+                sp.largest_cc.setChecked(bool(seg.get("largest_component")))
+                sp.island_enable.setChecked(bool(seg.get("island_enabled")))
                 if seg.get("island_size"):
-                    self.segment_panel.island_size.setValue(int(seg["island_size"]))
+                    sp.island_size.setValue(int(seg["island_size"]))
 
             al = d.get("align", {})
             if al:
-                a = self.align_panel
                 # ステップ幅などの「好み」は常に戻す
                 for widget, key in ((a.init_mode, "init_mode"),
                                     (a.translate_step, "translate_step"),
@@ -399,7 +386,6 @@ class MainWindow(QtWidgets.QMainWindow):
                     idx = al.get(key)
                     if idx is not None and 0 <= int(idx) < widget.count():
                         widget.setCurrentIndex(int(idx))
-                # 変換そのものはセッション復元時のみ
                 if include_transform:
                     a.transform.set_values(**{k: al[k] for k in
                                               ("tx", "ty", "tz", "rx", "ry", "rz")
@@ -414,35 +400,26 @@ class MainWindow(QtWidgets.QMainWindow):
             mg = d.get("merge", {})
             if mg:
                 if mg.get("blend"):
-                    self.merge_panel.blend.setCurrentText(mg["blend"])
+                    mp.blend.setCurrentText(mg["blend"])
                 if mg.get("target_triangles"):
-                    self.merge_panel.target_tris.setValue(int(mg["target_triangles"]))
+                    mp.target_tris.setValue(int(mg["target_triangles"]))
                 if mg.get("smooth") is not None:
-                    self.merge_panel.smooth.setValue(int(mg["smooth"]))
-                self.merge_panel.fill_holes.setChecked(bool(mg.get("fill_holes")))
-                self.merge_panel.high_quality.setChecked(bool(mg.get("high_quality")))
-                self.merge_panel.series_description.setText(
-                    mg.get("dicom_description", "") or "")
-                self.merge_panel.dicom_threshold.setChecked(
-                    bool(mg.get("dicom_threshold")))
-
+                    mp.smooth.setValue(int(mg["smooth"]))
+                mp.fill_holes.setChecked(bool(mg.get("fill_holes")))
+                mp.high_quality.setChecked(bool(mg.get("high_quality")))
+                mp.series_description.setText(mg.get("dicom_description", "") or "")
+                mp.dicom_threshold.setChecked(bool(mg.get("dicom_threshold")))
             self._last_folder = d.get("last_folder", "") or ""
         finally:
             self._suspend_rebuild = False
 
     def _qsettings(self):
-        """設定の保存先。
-
-        HEAD3DV1_SETTINGS_SCOPE で切り替えられる。自動テストがユーザーの
-        実際の環境設定 (閾値やブレンド方式) を上書きしないようにするため。
-        """
+        """設定の保存先。HEAD3DV1_SETTINGS_SCOPE で切り替えられる (自動テスト用)。"""
         scope = os.environ.get("HEAD3DV1_SETTINGS_SCOPE") or "head3Dv1"
         return QtCore.QSettings("head3Dv1", scope)
 
     def _restore_settings(self):
         """ウィンドウ位置と各パネルの設定を前回終了時の状態に戻す。"""
-        self._suspend_rebuild = False
-        self._last_folder = ""
         st = self._qsettings()
         geo = st.value("window/geometry")
         if geo is not None:
@@ -467,6 +444,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # セッション
     # ==================================================================
     def on_save_session(self):
+        from app.workers.tasks import SaveSessionWorker
         default = str(session.SESSIONS_DIR /
                       datetime.datetime.now().strftime("session_%Y%m%d_%H%M"))
         session.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -531,6 +509,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, "セッションがありません",
                 "復元できるセッションが見つかりませんでした。")
             return
+        from app.workers.tasks import LoadSessionWorker
         self._start(LoadSessionWorker(folder, config.SCRATCH_DIR),
                     self._on_session_loaded, "セッションを復元中…")
 
@@ -539,33 +518,24 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         # セッション復元では位置合わせまで戻す (作業状態そのものなので)
         self._apply_settings(data.get("settings", {}), include_transform=True)
-
         self.series_panel.entries.clear()
         self.viewer3d.clear()
         self._meshes.clear()
         self._set_preview_entry(None)
-
-        entries = []
-        for rec in data["entries"]:
-            entry = SeriesEntry(
-                title=rec["title"], role=rec.get("role", ""),
-                merged=bool(rec.get("merged")), meta=rec.get("meta", {}),
-                volume=rec.get("volume"), info=rec.get("info"),
-                color=normalize_color(rec.get("color")),
-                dicom_ref=rec.get("dicom"))
-            entries.append(entry)
+        entries = [SeriesEntry(title=rec["title"], role=rec.get("role", ""),
+                               merged=bool(rec.get("merged")), meta=rec.get("meta", {}),
+                               volume=rec.get("volume"), info=rec.get("info"),
+                               color=normalize_color(rec.get("color")),
+                               dicom_ref=rec.get("dicom"))
+                   for rec in data["entries"]]
         self.series_panel.add_entries(entries)
-
         if data.get("problems"):
             QtWidgets.QMessageBox.warning(
                 self, "一部を復元できませんでした",
                 "次の項目は復元できませんでした:\n\n" +
                 "\n".join(f"・{p}" for p in data["problems"]))
-
-        n = len(entries)
         self.statusBar().showMessage(
-            f"セッションを復元しました: {n} 件 "
-            f"({data.get('saved_at', '')})")
+            f"セッションを復元しました: {len(entries)} 件 ({data.get('saved_at', '')})")
         self.on_roles_changed()
 
     def on_cleanup_scratch(self):
@@ -585,10 +555,11 @@ class MainWindow(QtWidgets.QMainWindow):
     # ==================================================================
     def on_add_folder(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "DICOM フォルダを選択", getattr(self, "_last_folder", "") or "")
+            self, "DICOM フォルダを選択", self._last_folder or "")
         if not folder:
             return
         self._last_folder = folder
+        from app.workers.tasks import ScanWorker
         self._start(ScanWorker(folder), self._on_scan_done, "DICOM を走査中…")
 
     def _on_scan_done(self, result):
@@ -597,12 +568,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, "シリーズなし",
                 "このフォルダから CT シリーズを検出できませんでした。")
             return
-        entries = [
+        self.series_panel.add_entries([
             SeriesEntry(title=i.label(), info=i,
                         dicom_ref={"folder": str(i.folder), "series_uid": i.uid})
-            for i in result]
-        self.series_panel.add_entries(entries)
-
+            for i in result])
         warns = [i for i in result if not i.spacing_consistent and i.spacing_warning]
         if warns:
             QtWidgets.QMessageBox.warning(
@@ -624,13 +593,14 @@ class MainWindow(QtWidgets.QMainWindow):
             if ok != QtWidgets.QMessageBox.Yes:
                 return
         self._loading_index = index
+        from app.workers.tasks import LoadWorker
         self._start(LoadWorker(entry.info, config.SCRATCH_DIR),
                     self._on_load_done, "シリーズを読込中…")
 
     def _on_load_done(self, volume):
         if volume is None:
             return
-        entry = self.series_panel.entry(getattr(self, "_loading_index", -1))
+        entry = self.series_panel.entry(self._loading_index)
         if entry is None:
             return
         entry.volume = volume
@@ -638,8 +608,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.series_panel.refresh()
         self.statusBar().showMessage(
             f"読込完了: {volume.name} — {human(volume.nbytes)}")
-        # 一覧の描き直しは選択が変わらない限り selection_changed を出さない。
-        # プレビュー中に選んでいた行が読み終わったら、ここで表示を始める。
+        # 一覧の描き直しは選択が変わらない限り selection_changed を出さないので、
+        # プレビュー中に選んでいた行が読み終わったら、ここで表示を始める
         index = self.series_panel.list.currentRow()
         if self.series_panel.entry(index) is entry:
             self.on_selection_changed(index)
@@ -660,32 +630,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.series_panel.remove_entry(index)
         if was_previewed:
             self._set_preview_entry(None)
-            self._meshes.pop(PREVIEW_KEY, None)
-            self.viewer3d.remove_surface(PREVIEW_KEY)
+            self._drop_mesh(PREVIEW_KEY)
         if role:
-            self._meshes.pop(role, None)
-            self.viewer3d.remove_surface(role)
-        # 隠れているモードの面 (位置合わせに戻ったあとのプレビューなど) も、
-        # このシリーズから作ったものは捨てる。ボリュームと作業ファイルを
-        # 掴んだままにしないため。
+            self._drop_mesh(role)
+        # 隠れているモードの面も、このシリーズから作ったものは捨てる
+        # (ボリュームと作業ファイルを掴んだままにしないため)
         if entry.volume is not None:
             for key, mesh in list(self._meshes.items()):
                 if mesh.get("source") is entry.volume:
-                    self._meshes.pop(key, None)
-                    self.viewer3d.remove_surface(key)
+                    self._drop_mesh(key)
         if self.preview_mode:
             self._request_preview(self.series_panel.current_entry())
         elif role:
             self.on_roles_changed()
 
-    # ==================================================================
-    # プレビュー生成
-    # ==================================================================
+    def _drop_mesh(self, key: str):
+        self._meshes.pop(key, None)
+        self.viewer3d.remove_surface(key)
+
     def on_roles_changed(self):
         for role in (ROLE_FIXED, ROLE_MOVING):
             if self.series_panel.by_role(role) is None:
-                self._meshes.pop(role, None)
-                self.viewer3d.remove_surface(role)
+                self._drop_mesh(role)
         self.rebuild_previews()
 
     # ==================================================================
@@ -695,31 +661,26 @@ class MainWindow(QtWidgets.QMainWindow):
     def preview_mode(self) -> bool:
         return self._mode == MODE_PREVIEW
 
+    @_batched
     def on_mode_changed(self, index: int):
         mode = MODE_TABS[max(0, min(index, len(MODE_TABS) - 1))][1]
         if mode == self._mode:
             return
-
         # 離れる前の視点を覚えておき、戻ったときに復元する
         self._camera_by_mode[self._mode] = self.viewer3d.save_camera()
         self._mode = mode
-
-        # ★メッシュは破棄しない。表示を切り替えるだけにして、モードを往復しても
-        #   再メッシュ化 (数秒〜) が走らないようにする。
-        for key in (ROLE_FIXED, ROLE_MOVING):
-            self.viewer3d.set_visible(key, not self.preview_mode and self._show(key))
-        self.viewer3d.set_visible(PREVIEW_KEY, self.preview_mode)
-
-        self.series_panel.set_mode(self.preview_mode)
+        # メッシュは破棄せず表示を切り替えるだけ。往復しても再メッシュ化しない
+        for key in (ROLE_FIXED, ROLE_MOVING, PREVIEW_KEY):
+            self._apply_visibility(key)
+        preview = self.preview_mode
+        self.series_panel.set_mode(preview)
         for cb in (self.show_fixed, self.show_moving):
-            cb.setEnabled(not self.preview_mode)
-        self.merge_panel.set_align_widgets_visible(not self.preview_mode)
-        self.align_panel.setVisible(not self.preview_mode)
-        # 重なり誤差は位置合わせ専用の指標。プレビュー中に残っていると紛らわしい
-        if self.preview_mode:
+            cb.setEnabled(not preview)
+        self.merge_panel.set_align_widgets_visible(not preview)
+        self.align_panel.setVisible(not preview)
+        if preview:
+            # 重なり誤差は位置合わせ専用の指標なので消しておく
             self.progress.set_metric("")
-
-        if self.preview_mode:
             self.statusBar().showMessage(
                 "プレビュー: 一覧でシリーズを選ぶと、それだけが表示されます")
             self._request_preview(self.series_panel.current_entry())
@@ -732,12 +693,16 @@ class MainWindow(QtWidgets.QMainWindow):
             self.viewer3d.restore_camera(self._camera_by_mode.get(MODE_ALIGN))
             self.statusBar().showMessage("位置合わせモードに戻りました")
             self.on_transform_changed()
-
         self._update_actions()
 
     def _show(self, key: str) -> bool:
-        return {ROLE_FIXED: self.show_fixed, ROLE_MOVING: self.show_moving}[
-            key].isChecked()
+        return (self.show_fixed if key == ROLE_FIXED else self.show_moving).isChecked()
+
+    def _apply_visibility(self, key: str):
+        """その表示キーの面を、今のモードと表示切替に合わせて出し入れする。"""
+        visible = self.preview_mode if key == PREVIEW_KEY else (
+            not self.preview_mode and self._show(key))
+        self.viewer3d.set_visible(key, visible)
 
     # ==================================================================
     # 単体プレビュー (プレビューモード時のみ)
@@ -751,13 +716,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if entry is self._preview_entry and (
                 self.runner.busy or self._mesh_is_current(PREVIEW_KEY, entry)):
-            # もう表示中か、いま作っている最中。作り直すと実行中の処理を
-            # 中断して最初からやり直すことになる。
-            return
-        if getattr(self, "_preview_timer", None) is None:
-            self._preview_timer = QtCore.QTimer(self)
-            self._preview_timer.setSingleShot(True)
-            self._preview_timer.timeout.connect(self._fire_pending_preview)
+            return      # もう表示中か作っている最中 (作り直すと実行中の処理が無駄になる)
         self._pending_preview = entry
         self._preview_timer.start(PREVIEW_DEBOUNCE_MS)
 
@@ -765,11 +724,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_preview = entry
         self._fire_pending_preview()
 
+    @_batched
     def _fire_pending_preview(self):
         entry = self._pending_preview
-        if entry is None or not self.preview_mode:
-            return
-        if entry is None or not entry.loaded:
+        if entry is None or not self.preview_mode or not entry.loaded:
             return
         if self.runner.busy:
             # 実行中なら中断させ、完了通知 (on_busy_changed) で最新の要求を処理する
@@ -777,37 +735,32 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._pending_preview = None
         self._set_preview_entry(entry)
+        self._focus_preview_when_ready = True
         if self._mesh_is_current(PREVIEW_KEY, entry):
-            # 同じシリーズを同じ条件で作った面がもう出ている (モードの往復、
-            # 削除後の選び直しなど)。作り直さず、色と表示だけ合わせる。
+            # 同じ条件で作った面がもう出ている (モードの往復など)。色と表示だけ合わせる
             self._reuse_mesh(PREVIEW_KEY, entry)
-            self._focus_preview_when_ready = True
             self._after_previews()
             return
-        self._start_preview_mesh(entry)
-
-    def _start_preview_mesh(self, entry):
-        worker = MeshWorker(
-            PREVIEW_KEY, entry.volume, self.segment_panel.threshold,
-            largest_component=self.segment_panel.use_largest_component,
-            min_island_voxels=self.segment_panel.min_island_voxels,
-            scratch_dir=config.SCRATCH_DIR)
-        self._focus_preview_when_ready = True
         # プレビューは連打されうるので「処理中です」モーダルは出さない
-        self._start(worker, self._on_mesh_done,
+        self._start(self._mesh_worker(PREVIEW_KEY, entry), self._on_mesh_done,
                     f"プレビューを生成中… {entry.title}", quiet=True)
 
+    def _mesh_worker(self, key: str, entry):
+        from app.workers.tasks import MeshWorker
+        sp = self.segment_panel
+        return MeshWorker(key, entry.volume, sp.threshold,
+                          largest_component=sp.use_largest_component,
+                          min_island_voxels=sp.min_island_voxels,
+                          scratch_dir=config.SCRATCH_DIR)
+
     def _mesh_params(self) -> tuple:
+        from app.workers.tasks import MeshWorker
         sp = self.segment_panel
         return MeshWorker.params_of(sp.threshold, sp.use_largest_component,
                                     sp.min_island_voxels)
 
     def _mesh_is_current(self, key: str, entry) -> bool:
-        """その表示キーに、同じボリュームを今の条件で作った面がもう出ているか。
-
-        メッシュの形はボリュームとセグメント条件 (閾値、最大連結成分、
-        小島除去) だけで決まる。どちらも同じなら作り直しても同じ面になる。
-        """
+        """その表示キーに、同じボリュームを今のセグメント条件で作った面がもう出ているか。"""
         mesh = self._meshes.get(key)
         return (mesh is not None and entry is not None
                 and entry.volume is not None
@@ -818,19 +771,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reuse_mesh(self, key: str, entry):
         """作り直しを省いた面に、今の色と表示状態を当て直す。"""
         self.viewer3d.set_color(key, color_for_key(entry, key))
-        if key == PREVIEW_KEY:
-            self.viewer3d.set_visible(PREVIEW_KEY, self.preview_mode)
-        else:
-            self.viewer3d.set_visible(
-                key, not self.preview_mode and self._show(key))
+        self._apply_visibility(key)
 
+    @_batched
     def on_series_color_changed(self, index: int):
-        """表示色だけの変更。
-
-        メッシュは作り直さず、アクタのプロパティだけ差し替える
-        (透過スライダと同じ経路)。位置合わせ中に色を変えても作業が
-        巻き戻らないようにするため。
-        """
+        """表示色だけの変更。メッシュは作り直さず、アクタの色だけ差し替える。"""
         entry = self.series_panel.entry(index)
         if entry is None:
             return
@@ -844,11 +789,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f"HU 閾値 {value} — [再セグメント] で 3D プレビューに反映されます")
 
     def _set_preview_entry(self, entry):
-        """プレビュー対象を更新する。
-
-        一覧の色見本はどのスロットで表示中かによって色を決めるので、
-        パネル側にも同じ情報を渡しておく。
-        """
+        """プレビュー対象を更新する。一覧の色見本もこれで色を決める。"""
         self._preview_entry = entry
         self.series_panel.set_preview_entry(entry)
 
@@ -863,22 +804,17 @@ class MainWindow(QtWidgets.QMainWindow):
         return {ROLE_FIXED: "Fixed", ROLE_MOVING: "Moving",
                 PREVIEW_KEY: "プレビュー"}.get(key, key)
 
+    @_batched
     def rebuild_previews(self):
-        if self.runner.busy or getattr(self, "_suspend_rebuild", False):
+        if self.runner.busy or self._suspend_rebuild:
             return
-        # モードごとに必要な面だけを作る
-        wanted = ([PREVIEW_KEY] if self.preview_mode
-                  else [ROLE_FIXED, ROLE_MOVING])
+        # モードごとに必要な面だけを作る。他モードの面は再生成を避けるため残す
+        wanted = [PREVIEW_KEY] if self.preview_mode else [ROLE_FIXED, ROLE_MOVING]
         keys = [k for k in wanted if self._entry_for(k) is not None]
-        # 表示対象から外れたものは畳む。ただし *他モードの* 面は再生成を避ける
-        # ため残しておき、表示だけ落とす。
         for k in wanted:
             if k not in keys:
-                self._meshes.pop(k, None)
-                self.viewer3d.remove_surface(k)
+                self._drop_mesh(k)
         if not keys:
-            for k in wanted:
-                self.viewer3d.remove_surface(k)
             self.viewer2d.clear()
             self._update_actions()
             return
@@ -886,74 +822,58 @@ class MainWindow(QtWidgets.QMainWindow):
         self._next_mesh()
 
     def _next_mesh(self):
-        if not getattr(self, "_mesh_queue", None):
-            self._after_previews()
+        while self._mesh_queue:
+            key = self._mesh_queue.pop(0)
+            entry = self._entry_for(key)
+            if entry is None or not entry.loaded:
+                continue
+            if self._mesh_is_current(key, entry):
+                # 例: Moving を差し替えただけなら Fixed は作り直さない
+                self._reuse_mesh(key, entry)
+                continue
+            self._pending_role = key
+            self._start(self._mesh_worker(key, entry), self._on_mesh_done,
+                        f"{self._label_for(key)} のプレビューを生成中…")
             return
-        key = self._mesh_queue.pop(0)
-        entry = self._entry_for(key)
-        if entry is None or not entry.loaded:
-            self._next_mesh()
-            return
-        if self._mesh_is_current(key, entry):
-            # 例: Moving を差し替えただけなら Fixed は作り直さない
-            self._reuse_mesh(key, entry)
-            self._next_mesh()
-            return
-        self._pending_role = key
-        worker = MeshWorker(
-            key, entry.volume, self.segment_panel.threshold,
-            largest_component=self.segment_panel.use_largest_component,
-            min_island_voxels=self.segment_panel.min_island_voxels,
-            scratch_dir=config.SCRATCH_DIR)
-        self._start(worker, self._on_mesh_done,
-                    f"{self._label_for(key)} のプレビューを生成中…")
+        self._after_previews()
 
+    @_batched
     def _on_mesh_done(self, result):
         if result is None:
             self._mesh_queue = []
             return
         key = result["role"]
         self._meshes[key] = result
-
-        color = color_for_key(self._entry_for(key), key)
         opacity = {
             ROLE_FIXED: config.OPACITY_FIXED,
             ROLE_MOVING: self.moving_opacity.value() / 100.0,
             PREVIEW_KEY: config.OPACITY_PREVIEW,
         }.get(key, 1.0)
-        self.viewer3d.set_surface(key, result["poly"], color, opacity)
-        # モードに合わない面が紛れ込まないようにする
-        if key == PREVIEW_KEY:
-            self.viewer3d.set_visible(PREVIEW_KEY, self.preview_mode)
-        else:
-            self.viewer3d.set_visible(
-                key, not self.preview_mode and self._show(key))
-
+        self.viewer3d.set_surface(key, result["poly"],
+                                  color_for_key(self._entry_for(key), key), opacity)
+        self._apply_visibility(key)       # モードに合わない面が紛れ込まないように
         n = result["poly"].GetNumberOfPolys()
         self.statusBar().showMessage(
-            f"{self._label_for(key)}: {n:,} 三角形 "
-            f"(1/{result['factor']} に縮小)")
+            f"{self._label_for(key)}: {n:,} 三角形 (1/{result['factor']} に縮小)")
         self._next_mesh()
 
+    @_batched
     def _after_previews(self):
-        # 単体プレビューを点けた直後は、そこへカメラを寄せて確実に見えるようにする
-        # (別々に撮った CT は患者座標上で遠く離れていることがある)
-        focus = getattr(self, "_focus_preview_when_ready", False)
-        self._focus_preview_when_ready = False
-        # プレビュー中は、再セグメントで作り直した (または作り直しを省いた)
-        # ときも 2D とステータスを単体表示に合わせる。カメラを寄せるのは
-        # シリーズを選んで表示を始めたときだけ。
+        focus, self._focus_preview_when_ready = self._focus_preview_when_ready, False
         if self.preview_mode:
+            # 作り直した (または省いた) ときも 2D とステータスを単体表示に合わせる。
+            # カメラを寄せるのはシリーズを選んで表示を始めたときだけ
+            # (別々に撮った CT は患者座標上で遠く離れていることがある)
             entry = self._preview_entry
+            mesh = self._meshes.get(PREVIEW_KEY, {})
             if focus:
                 # CT は体軸に長いので、正面 (A) から見ないと形が読めない
                 self.viewer3d.focus_on(PREVIEW_KEY, view="前 (A)")
             # 2D も単体表示にする (moving=None で重ね合わせなしになる)
-            self.viewer2d.set_volumes(
-                self._meshes.get(PREVIEW_KEY, {}).get("preview_volume"),
-                None, self.segment_panel.threshold)
+            self.viewer2d.set_volumes(mesh.get("preview_volume"), None,
+                                      self.segment_panel.threshold)
             if entry is not None:
-                n = self._meshes.get(PREVIEW_KEY, {}).get("poly")
+                n = mesh.get("poly")
                 self.statusBar().showMessage(
                     f"プレビュー: {entry.title}"
                     + (f" ({n.GetNumberOfPolys():,} 三角形)" if n else ""))
@@ -962,25 +882,32 @@ class MainWindow(QtWidgets.QMainWindow):
 
         fixed = self._meshes.get(ROLE_FIXED)
         moving = self._meshes.get(ROLE_MOVING)
-
+        # 初期配置 (on_init_mode) の評価から新しい面で測る
+        self.metric = self._surface_metric(fixed, moving)
         if moving is not None:
             self._set_rotation_center(moving["poly"])
             self.on_init_mode()
-
-        if fixed is not None and moving is not None:
-            self.metric = SurfaceMetric(fixed["poly"], moving["poly"])
-        else:
-            self.metric = None
-
         self.viewer2d.set_volumes(
             fixed["preview_volume"] if fixed else None,
             moving["preview_volume"] if moving else None,
             self.segment_panel.threshold)
-
         self.viewer3d.reset_camera()
         self.on_transform_changed()
         self._update_actions()
-        self._refresh_grid_label()
+
+    def _surface_metric(self, fixed, moving):
+        """重なり誤差の KD 木。同じ 2 つの面から作ったものがあれば使い回す。"""
+        if fixed is None or moving is None:
+            self._metric_source = None        # 捨てた面を掴み続けない
+            return None
+        src = self._metric_source
+        if (src is not None and src[0] is fixed["poly"] and src[1] is moving["poly"]
+                and src[2] is self.metric):
+            return self.metric
+        from app.core.metrics import SurfaceMetric
+        metric = SurfaceMetric(fixed["poly"], moving["poly"])
+        self._metric_source = (fixed["poly"], moving["poly"], metric)
+        return metric
 
     def _set_rotation_center(self, poly):
         from vtkmodules.util import numpy_support
@@ -992,9 +919,12 @@ class MainWindow(QtWidgets.QMainWindow):
     # ==================================================================
     # 位置合わせ
     # ==================================================================
+    def _pair(self):
+        return (self.series_panel.by_role(ROLE_FIXED),
+                self.series_panel.by_role(ROLE_MOVING))
+
     def on_init_mode(self):
-        fixed = self.series_panel.by_role(ROLE_FIXED)
-        moving = self.series_panel.by_role(ROLE_MOVING)
+        fixed, moving = self._pair()
         if fixed is None or moving is None:
             return
         mode = ["dicom", "centroid", "stack_z"][self.align_panel.init_mode.currentIndex()]
@@ -1002,26 +932,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.on_transform_changed()
 
     def on_transform_changed(self):
-        """★ ここが軽いことが肝心。メッシュは作り直さず行列だけ差し替える。"""
-        matrix = self.align_panel.transform.matrix()
-        self.viewer3d.set_transform(ROLE_MOVING,
-                                    self.align_panel.transform.to_vtk_transform())
+        """ここが軽いことが肝心。メッシュは作り直さず行列だけ差し替える。"""
+        transform = self.align_panel.transform
+        matrix = transform.matrix()
+        self.viewer3d.set_transform(ROLE_MOVING, transform.to_vtk_transform())
         self.viewer2d.set_transform(matrix)
-
-        self.align_panel.set_metric_text(self.align_panel.transform.describe())
+        self.align_panel.set_metric_text(transform.describe())
+        text = ""
         if self.metric is not None and self.metric.ready:
-            result = self.metric.evaluate(matrix)
-            self.progress.set_metric(SurfaceMetric.format(result))
+            from app.core.metrics import SurfaceMetric
+            key = matrix.tobytes()
+            memo = self._metric_memo
+            if memo is None or memo[0] is not self.metric or memo[1] != key:
+                memo = self._metric_memo = (self.metric, key, self.metric.evaluate(matrix))
+            text = SurfaceMetric.format(memo[2])
         else:
-            self.progress.set_metric("")
+            self._metric_memo = None
+        self.progress.set_metric(text)
         self._refresh_grid_label()
 
     def _refresh_grid_label(self):
-        fixed = self.series_panel.by_role(ROLE_FIXED)
-        moving = self.series_panel.by_role(ROLE_MOVING)
+        fixed, moving = self._pair()
         if fixed is None or moving is None or not (fixed.loaded and moving.loaded):
             self.merge_panel.set_grid_text("出力グリッド: —")
             return
+        from app.core import resample
         try:
             grid = resample.compute_output_grid(
                 fixed.volume, moving.volume, self.align_panel.transform.matrix())
@@ -1034,10 +969,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.merge_panel.set_grid_text(text)
 
     def on_dice(self):
-        fixed = self.series_panel.by_role(ROLE_FIXED)
-        moving = self.series_panel.by_role(ROLE_MOVING)
+        fixed, moving = self._pair()
         if fixed is None or moving is None:
             return
+        from app.workers.tasks import DiceWorker
         self._start(DiceWorker(fixed.volume, moving.volume,
                                self.segment_panel.threshold,
                                self.align_panel.transform.matrix()),
@@ -1053,11 +988,11 @@ class MainWindow(QtWidgets.QMainWindow):
     # 結合 / 書出し
     # ==================================================================
     def on_merge(self):
-        fixed = self.series_panel.by_role(ROLE_FIXED)
-        moving = self.series_panel.by_role(ROLE_MOVING)
+        fixed, moving = self._pair()
         if fixed is None or moving is None:
             return
-
+        from app.core import resample
+        from app.workers.tasks import MergeWorker
         grid = self._last_grid or resample.compute_output_grid(
             fixed.volume, moving.volume, self.align_panel.transform.matrix())
         msg = (f"次の設定で結合します。\n\n"
@@ -1067,12 +1002,8 @@ class MainWindow(QtWidgets.QMainWindow):
                f"出力: {resample.describe_grid(grid)}")
         if grid["adjusted"]:
             msg += f"\n\n⚠ {grid['note']}"
-        if QtWidgets.QMessageBox.question(
-                self, "結合の確認", msg,
-                QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel
-        ) != QtWidgets.QMessageBox.Ok:
+        if not self._confirm("結合の確認", msg):
             return
-
         mode = blend_mod.normalize_mode(self.merge_panel.blend_mode_label)
         self._start(MergeWorker(fixed.volume, moving.volume,
                                 self.align_panel.transform.matrix(), mode,
@@ -1090,7 +1021,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if result is None:
             return
         volume, info = result["volume"], result["info"]
-
         fixed_before = self.series_panel.by_role(ROLE_FIXED)
         source_count = 2
         if fixed_before is not None and fixed_before.merged:
@@ -1098,77 +1028,72 @@ class MainWindow(QtWidgets.QMainWindow):
         info["source_count"] = source_count
         for e in self.series_panel.entries:
             e.role = ""
-        entry = SeriesEntry(title=volume.name, volume=volume, merged=True,
-                            role=ROLE_FIXED, meta=info)
-        self.series_panel.add_entries([entry])
-
-        self._meshes.pop(ROLE_MOVING, None)
-        self.viewer3d.remove_surface(ROLE_MOVING)
+        self.series_panel.add_entries([SeriesEntry(title=volume.name, volume=volume,
+                                                   merged=True, role=ROLE_FIXED, meta=info)])
+        self._drop_mesh(ROLE_MOVING)
         self.align_panel.transform.reset()
         self.align_panel.clear_history()
-
         self.statusBar().showMessage(
             f"結合完了: {volume.name} — 継ぎ目 {info['seam_axis']} 軸 / "
             f"重複 {info['overlap_mm']:.1f} mm")
         self.rebuild_previews()
 
-    def on_export(self):
+    def _confirm(self, title: str, text: str) -> bool:
+        return QtWidgets.QMessageBox.question(
+            self, title, text, QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel
+        ) == QtWidgets.QMessageBox.Ok
+
+    def _loaded_export_target(self):
+        """書き出し対象。無ければその旨を伝えて None を返す。"""
         entry = self._export_target()
         if entry is None or not entry.loaded:
             QtWidgets.QMessageBox.information(
-                self, "書き出し対象がありません",
-                "一覧でシリーズを選んでください。" if self.preview_mode
-                else "書き出すシリーズを Fixed に設定してください。")
-            return
+                self, NO_TARGET[0], NO_TARGET[1] if self.preview_mode else NO_TARGET[2])
+            return None
+        return entry
 
+    def on_export(self):
+        entry = self._loaded_export_target()
+        if entry is None:
+            return
         default = str(Path.home() / f"{entry.volume.name.replace(' ', '_')}.stl")
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, "STL の保存先", default, "STL ファイル (*.stl)")
         if not path:
             return
-
-        if QtWidgets.QMessageBox.question(
-                self, "書き出しの確認",
+        mp, threshold = self.merge_panel, self.segment_panel.threshold
+        if not self._confirm(
+                "書き出しの確認",
                 f"{entry.volume.name} をフル解像度でメッシュ化して書き出します。\n\n"
-                f"HU 閾値      : {self.segment_panel.threshold}\n"
-                f"目標三角形数 : {self.merge_panel.target_tris.value():,}\n"
-                f"平滑化       : {self.merge_panel.smooth.value()} 回\n\n"
-                f"{config.DISCLAIMER}",
-                QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel
-        ) != QtWidgets.QMessageBox.Ok:
+                f"HU 閾値      : {threshold}\n"
+                f"目標三角形数 : {mp.target_tris.value():,}\n"
+                f"平滑化       : {mp.smooth.value()} 回\n\n"
+                f"{config.DISCLAIMER}"):
             return
-
-        self._start(ExportWorker(entry.volume, path, self.segment_panel.threshold,
-                                 self.merge_panel.target_tris.value(),
-                                 self.merge_panel.smooth.value(),
-                                 self.merge_panel.fill_holes.isChecked(),
-                                 self.merge_panel.high_quality.isChecked()),
+        from app.workers.tasks import ExportWorker
+        self._start(ExportWorker(entry.volume, path, threshold, mp.target_tris.value(),
+                                 mp.smooth.value(), mp.fill_holes.isChecked(),
+                                 mp.high_quality.isChecked()),
                     self._on_export_done, "STL を書き出し中…")
 
     def on_export_dicom(self):
-        entry = self._export_target()
-        if entry is None or not entry.loaded:
-            QtWidgets.QMessageBox.information(
-                self, "書き出し対象がありません",
-                "一覧でシリーズを選んでください。" if self.preview_mode
-                else "書き出すシリーズを Fixed に設定してください。")
+        entry = self._loaded_export_target()
+        if entry is None:
             return
-
         parent = QtWidgets.QFileDialog.getExistingDirectory(
             self, "DICOM シリーズの保存先フォルダ", str(Path.home()))
         if not parent:
             return
-
+        from app.core import export_dicom
         volume = entry.volume
         description = self.merge_panel.dicom_description or None
         threshold = (self.segment_panel.threshold
                      if self.merge_panel.dicom_apply_threshold else None)
         plan = export_dicom.plan_export(volume, parent, description)
-
         note = ("\n\n⚠ HU 閾値 %d 未満を空気に置き換えます。"
                 % self.segment_panel.threshold) if threshold is not None else ""
-        if QtWidgets.QMessageBox.question(
-                self, "DICOM 書き出しの確認",
+        if not self._confirm(
+                "DICOM 書き出しの確認",
                 f"{volume.name} を CT DICOM シリーズとして書き出します。\n\n"
                 f"スライス数   : {plan['slices']:,} 枚 "
                 f"({plan['columns']} x {plan['rows']})\n"
@@ -1177,15 +1102,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"保存先       : {parent}\n\n"
                 f"元データではなく派生データ (DERIVED / SECONDARY) として、\n"
                 f"新しい SeriesInstanceUID で書き出します。"
-                f"{note}\n\n{config.DISCLAIMER}",
-                QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel
-        ) != QtWidgets.QMessageBox.Ok:
+                f"{note}\n\n{config.DISCLAIMER}"):
             return
-
         # 既存ファイルに混ざらないよう専用のサブフォルダを作る
-        folder = export_dicom.unique_dir(
-            parent, export_dicom.dicom_folder_name(volume))
-
+        folder = export_dicom.unique_dir(parent, export_dicom.dicom_folder_name(volume))
+        from app.workers.tasks import ExportDicomWorker
         self._start(ExportDicomWorker(volume, folder, description, threshold),
                     self._on_export_dicom_done, "DICOM を書き出し中…")
 
@@ -1250,40 +1171,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.set_message("エラーが発生しました")
 
     def _export_target(self):
-        """STL / DICOM 書き出しの対象。
-
-        プレビュー中は「いま見ているもの」を書き出せたほうが自然なので、
-        表示中のシリーズを対象にする。位置合わせ中は従来どおり Fixed。
-        """
+        """STL / DICOM 書き出しの対象。プレビュー中は表示中のシリーズ、それ以外は Fixed。"""
         return self._preview_entry if self.preview_mode else \
             self.series_panel.by_role(ROLE_FIXED)
 
     def _update_actions(self):
-        fixed = self.series_panel.by_role(ROLE_FIXED)
-        moving = self.series_panel.by_role(ROLE_MOVING)
+        fixed, moving = self._pair()
         busy = self.runner.busy
-
+        preview = self.preview_mode
         # 結合は位置合わせモード専用
-        has_both = fixed is not None and moving is not None
         self.merge_panel.set_merge_enabled(
-            not self.preview_mode and has_both and not busy,
+            not preview and fixed is not None and moving is not None and not busy,
             "プレビュー中は結合できません。[位置合わせ] タブに切り替えてください。"
-            if self.preview_mode
-            else self._why_disabled(fixed, moving, busy, need_moving=True))
+            if preview else self._why_disabled(fixed, moving, busy, need_moving=True))
 
         target = self._export_target()
         can_export = target is not None and target.loaded and not busy
-        if self.preview_mode:
-            reason = ("" if can_export
-                      else "読み込み済みのシリーズを一覧で選んでください。")
+        if preview:
+            reason = "" if can_export else "読み込み済みのシリーズを一覧で選んでください。"
         else:
             reason = self._why_disabled(fixed, moving, busy, need_moving=False)
         self.merge_panel.set_export_enabled(can_export, reason)
         self.merge_panel.set_export_target_label(
-            target.title if (can_export and self.preview_mode) else "")
-
-        self.align_panel.set_enabled_controls(
-            not self.preview_mode and moving is not None and not busy)
+            target.title if (can_export and preview) else "")
+        self.align_panel.set_enabled_controls(not preview and moving is not None and not busy)
 
     @staticmethod
     def _why_disabled(fixed, moving, busy, need_moving: bool) -> str:
@@ -1314,18 +1225,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer3d.close_viewer()
         self._save_settings()
         self._autosave_session()
-        # ここで scratch を全消しすると次回の復元ができなくなるので、
-        # セッションが参照していないファイルだけを掃除する。
+        # scratch を全消しすると次回の復元ができなくなるので、
+        # セッションが参照していないファイルだけを掃除する
         n = session.cleanup_unused_scratch(self.series_panel.entries)
         log.info("未使用の一時ファイルを %d 件削除しました", n)
         super().closeEvent(event)
 
     def _autosave_session(self):
-        """終了時の自動保存。
-
-        実体はコピーせず scratch を参照するだけなので一瞬で終わる。
-        次回起動時にここから復元を促す。
-        """
+        """終了時の自動保存。実体はコピーせず scratch を参照するだけなので一瞬で終わる。"""
         entries = list(self.series_panel.entries)
         if not entries:
             return
