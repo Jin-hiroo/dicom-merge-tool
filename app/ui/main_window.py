@@ -23,7 +23,7 @@ from app.core import session
 from app.core.memory import human
 from app.core.transform import initial_placement
 from app.ui.align_panel import AlignPanel
-from app.ui.merge_panel import MergePanel
+from app.ui.merge_panel import MergePanel, separator
 from app.ui.progress_bar import ProgressBar
 from app.ui.segment_panel import SegmentPanel
 from app.ui.series_panel import (PREVIEW_KEY, ROLE_FIXED, ROLE_MOVING,
@@ -72,13 +72,6 @@ def _batched(method):
     return wrapper
 
 
-def _separator():
-    line = QtWidgets.QFrame()
-    line.setFrameShape(QtWidgets.QFrame.HLine)
-    line.setStyleSheet("color:#2a2d35;")
-    return line
-
-
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
@@ -117,9 +110,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if os.environ.get("HEAD3DV1_NO_RESTORE") != "1":
             QtCore.QTimer.singleShot(400, self._offer_autosave_restore)
 
-    # ==================================================================
-    # UI 構築
-    # ==================================================================
+    # --- UI 構築 ----------------------------------------------------
     def _build_menu(self):
         m = self.menuBar().addMenu("ファイル")
         act_save = m.addAction("セッションを保存…")
@@ -129,8 +120,7 @@ class MainWindow(QtWidgets.QMainWindow):
         act_open.setShortcut(QtGui.QKeySequence.Open)
         act_open.triggered.connect(self.on_open_session)
         self.act_restore = m.addAction("前回のセッションを復元")
-        self.act_restore.triggered.connect(
-            lambda: self._start_restore(session.AUTOSAVE_DIR))
+        self.act_restore.triggered.connect(lambda: self._start_restore(session.AUTOSAVE_DIR))
         m.addSeparator()
         m.addAction("未使用の一時ファイルを削除").triggered.connect(self.on_cleanup_scratch)
 
@@ -207,7 +197,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rl.setContentsMargins(0, 0, 0, 0)
         rl.setSpacing(0)
         rl.addWidget(main, 1)
-        rl.addWidget(_separator())
+        rl.addWidget(separator())
         rl.addWidget(self.progress)
         self.setCentralWidget(root)
 
@@ -321,9 +311,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.runner.busy and ROLE_MOVING in self._meshes:
             self.align_panel.nudge_by_key(axis, sign, big)
 
-    # ==================================================================
-    # 設定の保存と復元
-    # ==================================================================
+    # --- 設定の保存と復元 ----------------------------------------------
     def _collect_settings(self) -> dict:
         a, sp, mp = self.align_panel, self.segment_panel, self.merge_panel
         return {
@@ -440,16 +428,13 @@ class MainWindow(QtWidgets.QMainWindow):
         except (TypeError, ValueError) as exc:
             log.warning("設定の保存に失敗しました: %s", exc)
 
-    # ==================================================================
-    # セッション
-    # ==================================================================
+    # --- セッション ----------------------------------------------------
     def on_save_session(self):
         from app.workers.tasks import SaveSessionWorker
-        default = str(session.SESSIONS_DIR /
-                      datetime.datetime.now().strftime("session_%Y%m%d_%H%M"))
+        stamp = datetime.datetime.now().strftime("session_%Y%m%d_%H%M")
+        default = str(session.SESSIONS_DIR / stamp)
         session.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        folder = QtWidgets.QFileDialog.getSaveFileName(
-            self, "セッションの保存先", default)[0]
+        folder = QtWidgets.QFileDialog.getSaveFileName(self, "セッションの保存先", default)[0]
         if not folder:
             return
         entries = self.series_panel.entries
@@ -458,11 +443,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, "保存するものがありません", "先にシリーズを読み込んでください。")
             return
         n_vol = sum(1 for e in entries if e.merged and e.volume is not None)
-        self.statusBar().showMessage(
-            f"セッションを保存中… (結合結果 {n_vol} 件の実体をコピーします)")
-        self._start(SaveSessionWorker(folder, list(entries),
-                                      self._collect_settings(), copy_volumes=True),
-                    self._on_session_saved, "セッションを保存中…")
+        self.statusBar().showMessage(f"セッションを保存中… (結合結果 {n_vol} 件の実体をコピーします)")
+        self._start(SaveSessionWorker(folder, list(entries), self._collect_settings(),
+                                      copy_volumes=True), self._on_session_saved, "セッションを保存中…")
 
     def _on_session_saved(self, info):
         if not info:
@@ -506,12 +489,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _start_restore(self, folder):
         if not session.is_session(folder):
             QtWidgets.QMessageBox.information(
-                self, "セッションがありません",
-                "復元できるセッションが見つかりませんでした。")
+                self, "セッションがありません", "復元できるセッションが見つかりませんでした。")
             return
         from app.workers.tasks import LoadSessionWorker
-        self._start(LoadSessionWorker(folder, config.SCRATCH_DIR),
-                    self._on_session_loaded, "セッションを復元中…")
+        self._start(LoadSessionWorker(folder, config.SCRATCH_DIR), self._on_session_loaded,
+                    "セッションを復元中…")
 
     def _on_session_loaded(self, data):
         if not data:
@@ -540,19 +522,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def on_cleanup_scratch(self):
         used = len(session.scratch_files_in_use(self.series_panel.entries))
-        if QtWidgets.QMessageBox.question(
-                self, "一時ファイルの削除",
-                f"現在使用中でない scratch の一時ファイルを削除します。\n"
-                f"(使用中の {used} 件は残します)\n\n続けますか？",
-                QtWidgets.QMessageBox.Ok | QtWidgets.QMessageBox.Cancel
-        ) != QtWidgets.QMessageBox.Ok:
+        if not self._confirm("一時ファイルの削除",
+                             f"現在使用中でない scratch の一時ファイルを削除します。\n"
+                             f"(使用中の {used} 件は残します)\n\n続けますか？"):
             return
         n = session.cleanup_unused_scratch(self.series_panel.entries)
         self.statusBar().showMessage(f"一時ファイルを {n} 件削除しました")
 
-    # ==================================================================
-    # シリーズ操作
-    # ==================================================================
+    # --- シリーズ操作 --------------------------------------------------
     def on_add_folder(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(
             self, "DICOM フォルダを選択", self._last_folder or "")
@@ -565,8 +542,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_scan_done(self, result):
         if not result:
             QtWidgets.QMessageBox.information(
-                self, "シリーズなし",
-                "このフォルダから CT シリーズを検出できませんでした。")
+                self, "シリーズなし", "このフォルダから CT シリーズを検出できませんでした。")
             return
         self.series_panel.add_entries([
             SeriesEntry(title=i.label(), info=i,
@@ -594,8 +570,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
         self._loading_index = index
         from app.workers.tasks import LoadWorker
-        self._start(LoadWorker(entry.info, config.SCRATCH_DIR),
-                    self._on_load_done, "シリーズを読込中…")
+        self._start(LoadWorker(entry.info, config.SCRATCH_DIR), self._on_load_done, "シリーズを読込中…")
 
     def _on_load_done(self, volume):
         if volume is None:
@@ -606,8 +581,7 @@ class MainWindow(QtWidgets.QMainWindow):
         entry.volume = volume
         entry.title = f"{volume.name}"
         self.series_panel.refresh()
-        self.statusBar().showMessage(
-            f"読込完了: {volume.name} — {human(volume.nbytes)}")
+        self.statusBar().showMessage(f"読込完了: {volume.name} — {human(volume.nbytes)}")
         # 一覧の描き直しは選択が変わらない限り selection_changed を出さないので、
         # プレビュー中に選んでいた行が読み終わったら、ここで表示を始める
         index = self.series_panel.list.currentRow()
@@ -654,9 +628,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._drop_mesh(role)
         self.rebuild_previews()
 
-    # ==================================================================
-    # モード切替
-    # ==================================================================
+    # --- モード切替 ----------------------------------------------------
     @property
     def preview_mode(self) -> bool:
         return self._mode == MODE_PREVIEW
@@ -681,8 +653,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if preview:
             # 重なり誤差は位置合わせ専用の指標なので消しておく
             self.progress.set_metric("")
-            self.statusBar().showMessage(
-                "プレビュー: 一覧でシリーズを選ぶと、それだけが表示されます")
+            self.statusBar().showMessage("プレビュー: 一覧でシリーズを選ぶと、それだけが表示されます")
             self._request_preview(self.series_panel.current_entry())
         else:
             self._set_preview_entry(None)
@@ -704,9 +675,7 @@ class MainWindow(QtWidgets.QMainWindow):
             not self.preview_mode and self._show(key))
         self.viewer3d.set_visible(key, visible)
 
-    # ==================================================================
-    # 単体プレビュー (プレビューモード時のみ)
-    # ==================================================================
+    # --- 単体プレビュー (プレビューモード時のみ) --------------------
     def on_selection_changed(self, row: int):
         """プレビュー中は「選択＝即表示」。連打に耐えるようデバウンスする。"""
         if not self.preview_mode:
@@ -785,8 +754,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def on_threshold_preview(self, value: int):
         self.viewer2d.set_threshold(value)
-        self.statusBar().showMessage(
-            f"HU 閾値 {value} — [再セグメント] で 3D プレビューに反映されます")
+        self.statusBar().showMessage(f"HU 閾値 {value} — [再セグメント] で 3D プレビューに反映されます")
 
     def _set_preview_entry(self, entry):
         """プレビュー対象を更新する。一覧の色見本もこれで色を決める。"""
@@ -849,8 +817,8 @@ class MainWindow(QtWidgets.QMainWindow):
             ROLE_MOVING: self.moving_opacity.value() / 100.0,
             PREVIEW_KEY: config.OPACITY_PREVIEW,
         }.get(key, 1.0)
-        self.viewer3d.set_surface(key, result["poly"],
-                                  color_for_key(self._entry_for(key), key), opacity)
+        color = color_for_key(self._entry_for(key), key)
+        self.viewer3d.set_surface(key, result["poly"], color, opacity)
         self._apply_visibility(key)       # モードに合わない面が紛れ込まないように
         n = result["poly"].GetNumberOfPolys()
         self.statusBar().showMessage(
@@ -916,9 +884,7 @@ class MainWindow(QtWidgets.QMainWindow):
         pts = numpy_support.vtk_to_numpy(poly.GetPoints().GetData())
         self.align_panel.set_center(pts.mean(axis=0))
 
-    # ==================================================================
-    # 位置合わせ
-    # ==================================================================
+    # --- 位置合わせ ----------------------------------------------------
     def _pair(self):
         return (self.series_panel.by_role(ROLE_FIXED),
                 self.series_panel.by_role(ROLE_MOVING))
@@ -984,9 +950,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.set_metric(self.progress.metric.text() + "   " + result["note"])
         self.statusBar().showMessage(result["note"])
 
-    # ==================================================================
-    # 結合 / 書出し
-    # ==================================================================
+    # --- 結合 / 書出し ----------------------------------------------
     def on_merge(self):
         fixed, moving = self._pair()
         if fixed is None or moving is None:
@@ -1120,8 +1084,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f"サイズ       : {human(info['total_bytes'])}\n"
             f"シリーズ説明 : {info['series_description']}\n"
             f"SeriesInstanceUID:\n{info['series_uid']}")
-        self.statusBar().showMessage(
-            f"DICOM 書き出し完了: {info['files']:,} 枚 → {info['folder']}")
+        self.statusBar().showMessage(f"DICOM 書き出し完了: {info['files']:,} 枚 → {info['folder']}")
 
     def _on_export_done(self, stats):
         if not stats:
@@ -1136,9 +1099,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f"ファイル : {human(stats['file_bytes'])}")
         self.statusBar().showMessage(f"書き出し完了: {stats['path']}")
 
-    # ==================================================================
-    # 共通
-    # ==================================================================
+    # --- 共通 ----------------------------------------------------------
     def _start(self, worker, on_done, message: str, quiet: bool = False):
         if self.runner.busy:
             if not quiet:
