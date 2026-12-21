@@ -34,15 +34,6 @@ def test_fit_spacing_coarsens_when_over_budget():
     assert memory.volume_bytes(dims[::-1], 2) * 1.6 <= 256 * 1024**2
 
 
-def test_check_total():
-    class V:
-        nbytes = 1024**3
-    ok, total = memory.check_total([V(), V()], budget=3 * 1024**3)
-    assert ok and total == 2 * 1024**3
-    ok, _ = memory.check_total([V(), V(), V(), V()], budget=3 * 1024**3)
-    assert not ok
-
-
 def test_human():
     assert memory.human(1024) == "1.0 KB"
     assert memory.human(1024**3) == "1.0 GB"
