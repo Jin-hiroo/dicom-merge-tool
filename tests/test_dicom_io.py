@@ -1,4 +1,7 @@
 """DICOM 読込の検証: ジオメトリと HU が生成時の値と一致するか。"""
+import shutil
+import time
+
 import numpy as np
 import pydicom
 import pytest
@@ -46,3 +49,18 @@ def test_pixels_follow_pydicom(phantom, edit):
             dicom_io._pixels(ds, ds.Rows, ds.Columns)
     else:
         assert np.array_equal(dicom_io._pixels(ds, ds.Rows, ds.Columns), want)
+
+
+@pytest.mark.parametrize("cancel", [None, lambda: time.sleep(0.3) or True])
+def test_failed_load_leaves_no_scratch(phantom, tmp_path, cancel):
+    """多くのスライスが読めなくても、元の例外 (または中断) で終わり作業ファイルを残さない。"""
+    shutil.copytree(phantom["folder_a"], tmp_path / "a")
+    info = dicom_io.scan_folder(tmp_path / "a")[0]
+    for _, f in info.files[20:]:
+        f.unlink()
+    if cancel:
+        assert dicom_io.load_series(info, tmp_path / "s", cancel_cb=cancel) is None
+    else:
+        with pytest.raises(FileNotFoundError):
+            dicom_io.load_series(info, tmp_path / "s")
+    assert list((tmp_path / "s").iterdir()) == []
