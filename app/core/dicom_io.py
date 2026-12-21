@@ -212,15 +212,18 @@ def load_series(info: SeriesInfo, scratch_dir=None,
 
 
 def _pixels(ds, ny: int, nx: int) -> np.ndarray:
-    """ds.pixel_array と同じ値。非圧縮 16bit 1 フレームはバッファを直接読む (速い)。"""
+    """ds.pixel_array と同じ値。非圧縮 16bit 1 フレームで pydicom が検証する要素が揃って
+    正しいときだけバッファを直接読む (速い)。それ以外は pixel_array に任せる (欠ければ例外)。"""
     ts = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
     if (ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian) and "PixelData" in ds
-            and ds.get("SamplesPerPixel", 1) == 1 and ds.get("BitsAllocated") == 16
-            and int(ds.get("NumberOfFrames") or 1) == 1
+            and ds.get("SamplesPerPixel") == 1 and ds.get("BitsAllocated") == 16
+            and ds.get("BitsStored") in range(1, 17) and ds.get("PixelRepresentation") in (0, 1)
+            and ds.get("PhotometricInterpretation") in ("MONOCHROME1", "MONOCHROME2")
+            and ds.get("NumberOfFrames", 1) == 1
             and (ds.get("Rows"), ds.get("Columns")) == (ny, nx)
             and len(ds.PixelData) == ny * nx * 2):
-        px = np.frombuffer(ds.PixelData, "<i2" if ds.get("PixelRepresentation") else "<u2")
-        shift = 16 - int(ds.get("BitsStored") or 16)
+        px = np.frombuffer(ds.PixelData, "<i2" if ds.PixelRepresentation else "<u2")
+        shift = 16 - int(ds.BitsStored)
         if shift:   # pydicom と同じく、使っていない上位ビットを捨てる (符号付きは符号拡張)
             px = np.right_shift(np.left_shift(px, shift), shift)
         return px.reshape(ny, nx)
