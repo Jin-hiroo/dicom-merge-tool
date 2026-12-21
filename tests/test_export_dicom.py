@@ -1,4 +1,5 @@
 """DICOM 書き出しの検証 (中核は読み戻してジオメトリと HU が完全に一致すること)。"""
+import dataclasses
 import itertools
 import re
 
@@ -107,6 +108,15 @@ def test_failure_keeps_existing_files(merged, tmp_path, monkeypatch):
     with pytest.raises(ZeroDivisionError):
         export_dicom.export_volume_to_dicom(merged, tmp_path)
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == old
+
+
+def test_non_contiguous_volume(volumes, tmp_path, scratch):
+    """転置などで C 連続でないボリュームも、元と同じ値で書き出せること。"""
+    va = volumes[0]
+    vol = dataclasses.replace(va, array=np.asarray(va.array).transpose(0, 2, 1), path=None)
+    export_dicom.export_volume_to_dicom(vol, tmp_path / "t")
+    back = export_dicom.read_back_volume(tmp_path / "t", scratch)
+    assert np.array_equal(np.asarray(back.array), vol.array)
 
 
 def test_folder_naming(merged, volumes, tmp_path):
