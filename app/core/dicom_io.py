@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -219,7 +220,9 @@ def load_series(info: SeriesInfo, scratch_dir=None,
             Path(path).unlink(missing_ok=True)
             return None
         arr.flush()
-    except Exception:
+    except Exception as exc:
+        # 読み込みスレッドのフレームが memmap を握ったままだと消せない (Windows)
+        traceback.clear_frames(exc.__traceback__)
         del arr
         Path(path).unlink(missing_ok=True)
         raise
