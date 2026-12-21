@@ -23,9 +23,7 @@ def human(nbytes: float) -> str:
 def binning_for_budget(shape_zyx, itemsize: int, target_bytes: int) -> int:
     """等方ビニング係数。予算内に収まる最小の整数を返す (1 以上)。"""
     current = volume_bytes(shape_zyx, itemsize)
-    if current <= target_bytes:
-        return 1
-    return max(1, math.ceil((current / target_bytes) ** (1.0 / 3.0)))
+    return 1 if current <= target_bytes else max(1, math.ceil((current / target_bytes) ** (1 / 3)))
 
 
 def grid_dims(bounds: np.ndarray, spacing) -> tuple:
