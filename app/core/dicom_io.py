@@ -1,8 +1,4 @@
-"""DICOM シリーズの検出と読み込み。
-
-読み込みは 1 スライスずつ memmap に書き出すストリーミング方式。
-全スライスを一度に RAM へ載せないため 500 スライス超でも安全。
-"""
+"""DICOM シリーズの検出と読み込み (1 スライスずつ memmap に書くので大きなシリーズでも安全)。"""
 from __future__ import annotations
 
 import logging
@@ -68,21 +64,13 @@ class SeriesInfo:
     origin: tuple = (0.0, 0.0, 0.0)
     frame_of_reference: str = ""
 
-    @property
-    def n_slices(self) -> int:
-        return len(self.files)
-
-    @property
-    def shape_zyx(self) -> tuple:
-        return (self.n_slices, self.rows, self.cols)
-
-    @property
-    def nbytes(self) -> int:
-        return self.n_slices * self.rows * self.cols * 2
+    n_slices = property(lambda self: len(self.files))
+    shape_zyx = property(lambda self: (self.n_slices, self.rows, self.cols))
+    nbytes = property(lambda self: self.n_slices * self.rows * self.cols * 2)
 
     def label(self) -> str:
-        desc = self.description or "(無題)"
-        return f"{desc} — {self.n_slices} スライス / {self.cols}x{self.rows}"
+        return (f"{self.description or '(無題)'} \u2014 "
+                f"{self.n_slices} スライス / {self.cols}x{self.rows}")
 
 
 def _as_floats(value, default):
@@ -93,10 +81,7 @@ def _as_floats(value, default):
 
 
 def scan_folder(folder, progress_cb=None, cancel_cb=None) -> list[SeriesInfo]:
-    """フォルダを再帰走査し SeriesInstanceUID ごとにシリーズを構築する。
-
-    ピクセルデータは読まない (stop_before_pixels=True) ので高速。
-    """
+    """フォルダを再帰走査し SeriesInstanceUID ごとにシリーズを作る (ピクセルは読まない)。"""
     folder = Path(folder)
     paths = [p for p in folder.rglob("*") if p.is_file() and not p.name.startswith(".")]
     total = max(len(paths), 1)
@@ -128,8 +113,7 @@ def _build_series(uid, folder, items) -> SeriesInfo | None:
     ref = items[0][1]
     iop = _as_floats(getattr(ref, "ImageOrientationPatient", None),
                      (1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
-    row_cos = np.array(iop[:3], float)
-    col_cos = np.array(iop[3:], float)
+    row_cos, col_cos = np.array(iop[:3], float), np.array(iop[3:], float)
     n = np.cross(row_cos, col_cos)
     norm = np.linalg.norm(n)
     if norm < 1e-9:
@@ -150,20 +134,12 @@ def _build_series(uid, folder, items) -> SeriesInfo | None:
     ps = _as_floats(getattr(ref, "PixelSpacing", None), (1.0, 1.0))
 
     return SeriesInfo(
-        uid=uid,
-        folder=Path(folder),
-        files=[(k[0], k[1]) for k in keyed],
-        rows=int(getattr(ref, "Rows", 0)),
-        cols=int(getattr(ref, "Columns", 0)),
-        pixel_spacing=(float(ps[0]), float(ps[1])),
-        slice_spacing=spacing_z,
-        spacing_consistent=consistent,
-        spacing_warning=warn,
-        row_cosine=tuple(row_cos),
-        col_cosine=tuple(col_cos),
-        origin=tuple(keyed[0][2]),
-        **{k: str(getattr(ref, kw, "") or "") for k, kw in _TEXT_FIELDS.items()},
-    )
+        uid=uid, folder=Path(folder), files=[(k[0], k[1]) for k in keyed],
+        rows=int(getattr(ref, "Rows", 0)), cols=int(getattr(ref, "Columns", 0)),
+        pixel_spacing=(float(ps[0]), float(ps[1])), slice_spacing=spacing_z,
+        spacing_consistent=consistent, spacing_warning=warn,
+        row_cosine=tuple(row_cos), col_cosine=tuple(col_cos), origin=tuple(keyed[0][2]),
+        **{k: str(getattr(ref, kw, "") or "") for k, kw in _TEXT_FIELDS.items()})
 
 
 def _slice_spacing(projections: np.ndarray, ref) -> tuple[float, bool, str]:
@@ -182,27 +158,19 @@ def _slice_spacing(projections: np.ndarray, ref) -> tuple[float, bool, str]:
     return abs(median), True, ""
 
 
-# ----------------------------------------------------------------------
-def load_series(info: SeriesInfo, scratch_dir=None,
-                progress_cb=None, cancel_cb=None) -> Volume | None:
-    """シリーズを HU の int16 memmap として読み込み Volume を返す。
-
-    キャンセルされた場合は None を返す。
-    """
+def load_series(info: SeriesInfo, scratch_dir=None, progress_cb=None, cancel_cb=None) -> Volume | None:
+    """シリーズを HU の int16 memmap として読み込み Volume を返す (キャンセル時は None)。"""
     nz, ny, nx = info.shape_zyx
     if nz == 0 or ny == 0 or nx == 0:
         raise ValueError("シリーズにスライスがありません")
 
     arr, path = new_memmap((nz, ny, nx), scratch_dir, prefix="series")
-
-    def read(k, fpath):
-        _read_hu_slice(fpath, ny, nx, arr[k])
-
     cancelled = False
     try:
         # 読み込みはスレッドに任せ、進捗とキャンセルはこのスレッドで順に見る
         with ThreadPoolExecutor(_READ_THREADS) as pool:
-            jobs = [pool.submit(read, k, f) for k, (_, f) in enumerate(info.files)]
+            jobs = [pool.submit(_read_hu_slice, f, ny, nx, arr[k])
+                    for k, (_, f) in enumerate(info.files)]
             try:
                 for k, job in enumerate(jobs):
                     cancelled = bool(cancel_cb and cancel_cb())
@@ -231,17 +199,14 @@ def load_series(info: SeriesInfo, scratch_dir=None,
                           np.array(info.col_cosine, float),
                           np.cross(info.row_cosine, info.col_cosine)], axis=1)
     # PixelSpacing = [行間隔(y), 列間隔(x)] の順である点に注意
-    spacing = (float(info.pixel_spacing[1]),
-               float(info.pixel_spacing[0]),
+    spacing = (float(info.pixel_spacing[1]), float(info.pixel_spacing[0]),
                float(info.slice_spacing))
     meta = {"series_uid": info.uid, "modality": info.modality,
             "frame_of_reference": info.frame_of_reference, "n_slices": nz,
             "spacing_warning": info.spacing_warning}
     meta.update((k, getattr(info, k)) for k in PATIENT_STUDY_FIELDS)
-    return Volume(array=arr, spacing=spacing,
-                  origin=tuple(float(v) for v in info.origin),
-                  direction=direction,
-                  name=info.description or f"Series {info.uid[-8:]}",
+    return Volume(array=arr, spacing=spacing, origin=tuple(float(v) for v in info.origin),
+                  direction=direction, name=info.description or f"Series {info.uid[-8:]}",
                   meta=meta, path=Path(path))
 
 
@@ -272,16 +237,14 @@ def _read_hu_slice(path, ny, nx, out: np.ndarray) -> None:
     intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
     if (slope == 1.0 and intercept.is_integer() and abs(intercept) <= 1 << 16
             and px.dtype.kind in "iu" and px.dtype.itemsize <= 2):
-        # 16bit 整数 + 整数 intercept は float32 でも誤差なく表せるので、
-        # 整数のまま計算しても float32 経由と同じ値になる (そして速い)
+        # 16bit 整数 + 整数 intercept は float32 でも厳密なので、整数で計算しても同じ値 (速い)
         c = int(intercept)
         if px.dtype.itemsize == 2 and out.dtype == np.int16:
             info = np.iinfo(px.dtype)
             lo = max(config.HU_MIN - c, info.min)
             hi = min(config.HU_MAX - c, info.max)
             if lo <= hi:
-                # 先に格納値で切れば足した結果は int16 に収まるので、
-                # 16bit の折り返し加算でそのまま正しい値になる
+                # 先に格納値で切れば和は int16 に収まり、16bit の折り返し加算で正しい値になる
                 np.add(np.clip(px, lo, hi).view(np.uint16), np.uint16(c & 0xFFFF),
                        out=out.view(np.uint16))
                 return

@@ -25,10 +25,7 @@ class LoadWorker(FunctionWorker):
 
 
 class MeshWorker(Worker):
-    """プレビュー用サーフェスを作る (必要なら先に連結成分クリーニング)。
-
-    結果は dict で返し、UI 側が actor に繋ぐ。
-    """
+    """プレビュー用サーフェスを作る (必要なら先に連結成分クリーニング)。"""
 
     def __init__(self, role: str, volume, threshold: float,
                  largest_component: bool = False, min_island_voxels: int = 0,
@@ -106,11 +103,7 @@ class SaveSessionWorker(FunctionWorker):
 
 
 class LoadSessionWorker(Worker):
-    """セッションを復元する。
-
-    結合結果は memmap を開くだけで即座に戻るが、元 DICOM シリーズは
-    フォルダから読み直す必要があるので、そのぶん時間がかかる。
-    """
+    """セッションを復元する (元 DICOM シリーズはフォルダから読み直す)。"""
 
     def __init__(self, folder, scratch_dir=None):
         super().__init__()
@@ -125,8 +118,7 @@ class LoadSessionWorker(Worker):
         if data.get("cancelled") or self.is_cancelled():
             return None
 
-        needs = [e for e in data["entries"]
-                 if e["kind"] == "dicom" and e.get("was_loaded")]
+        needs = [e for e in data["entries"] if e["kind"] == "dicom" and e.get("was_loaded")]
         for i, entry in enumerate(needs):
             if self.is_cancelled():
                 return None

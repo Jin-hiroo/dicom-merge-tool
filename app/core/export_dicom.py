@@ -1,9 +1,7 @@
-"""CT DICOM シリーズとしての書き出し。
+"""CT DICOM シリーズとしての書き出し (``dicom_io.py`` で読み戻すと同じジオメトリと HU)。
 
-``dicom_io.py`` の読み込みの逆変換で、書き出し → 読み戻しでジオメトリと HU が
-一致する (tests/test_export_dicom.py で担保)。派生データなので ImageType は
-DERIVED/SECONDARY、由来は DerivationDescription に残す。患者・検査情報は
-元シリーズから引き継ぎ、SeriesInstanceUID と FrameOfReferenceUID は新規に採番する。
+派生データなので ImageType は DERIVED/SECONDARY。患者・検査情報は元シリーズから引き継ぎ、
+SeriesInstanceUID と FrameOfReferenceUID は新規に採番する。
 """
 from __future__ import annotations
 
@@ -12,6 +10,7 @@ import os
 import re
 import struct
 from collections import deque
+from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -24,22 +23,12 @@ from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 from app import config
 from app.core.volume import Volume
 
-# 16bit 符号なし + intercept という実機 CT と同じ格納形式にする。
-# 符号付きより対応ビューアが多い。
-STORED_INTERCEPT = -1024.0
-STORED_SLOPE = 1.0
-STORED_MAX = 65535
-
-# 骨を見る既定の表示ウィンドウ
-DEFAULT_WINDOW_CENTER = 500
-DEFAULT_WINDOW_WIDTH = 2000
-
-# 元検査のシリーズ番号と衝突しないよう高い番号から振る
-DERIVED_SERIES_NUMBER_BASE = 9000
-
+# 実機 CT と同じ 16bit 符号なし + intercept で格納する (符号付きより対応ビューアが多い)
+STORED_INTERCEPT, STORED_SLOPE, STORED_MAX = -1024.0, 1.0, 65535
+DEFAULT_WINDOW_CENTER, DEFAULT_WINDOW_WIDTH = 500, 2000    # 骨を見る既定の表示ウィンドウ
+DERIVED_SERIES_NUMBER_BASE = 9000  # 元検査のシリーズ番号と衝突しないよう高い番号から
 CHARSET = "ISO_IR 192"      # UTF-8 (説明に日本語が来ても壊れない)
-# スライスごとに変わる要素: SOPInstanceUID, InstanceNumber,
-# ImagePositionPatient, SliceLocation (PixelData は最後に直接付ける)
+# スライスごとに変わる要素 (SOPInstanceUID, InstanceNumber, ImagePositionPatient, SliceLocation)
 _PER_SLICE = (0x00080018, 0x00200013, 0x00200032, 0x00201041)
 # File Meta で変わる要素: MediaStorageSOPInstanceUID, ImplementationClassUID
 _PER_SLICE_META = (0x00020003, 0x00020012)
@@ -47,15 +36,9 @@ _WRITERS = min(4, os.cpu_count() or 1)
 
 
 def sanitize_name(text: str, fallback: str = "MERGED") -> str:
-    """フォルダ名に使える ASCII 文字列にする。
-
-    日本語名 ("結合結果 #1 (2 シリーズ)") は数字と記号しか残らないので、
-    英数字が 3 文字未満になった場合は fallback を使う。
-    """
+    """フォルダ名に使える ASCII 文字列にする (英数字が 3 文字未満なら fallback)。"""
     ascii_only = re.sub(r"[^A-Za-z0-9._-]+", "_", str(text)).strip("_")
-    if len(re.sub(r"[^A-Za-z0-9]", "", ascii_only)) < 3:
-        return fallback
-    return ascii_only
+    return fallback if len(re.sub(r"[^A-Za-z0-9]", "", ascii_only)) < 3 else ascii_only
 
 
 def _sources(volume: Volume):
@@ -94,12 +77,10 @@ def _derivation_text(volume: Volume) -> str:
 def plan_export(volume: Volume, out_dir, series_description: str | None = None) -> dict:
     """書き出し前に見積もりを返す (UI の確認ダイアログ用)。"""
     nz, ny, nx = volume.shape_zyx
-    return {
-        "slices": nz, "rows": ny, "columns": nx, "bytes_per_slice": ny * nx * 2,
-        "total_bytes": ny * nx * 2 * nz + nz * 2048,   # ヘッダぶんを概算で加算
-        "folder": str(out_dir),
-        "series_description": series_description or default_description(volume),
-    }
+    return {"slices": nz, "rows": ny, "columns": nx, "bytes_per_slice": ny * nx * 2,
+            "total_bytes": ny * nx * 2 * nz + nz * 2048,   # ヘッダぶんを概算で加算
+            "folder": str(out_dir),
+            "series_description": series_description or default_description(volume)}
 
 
 def default_description(volume: Volume) -> str:
@@ -110,16 +91,12 @@ def default_description(volume: Volume) -> str:
     return f"{sanitize_name(volume.name, 'CT')} - head3Dv1"
 
 
-def export_volume_to_dicom(volume: Volume, out_dir,
-                           series_description: str | None = None,
-                           threshold: float | None = None,
-                           series_number: int | None = None,
+def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | None = None,
+                           threshold: float | None = None, series_number: int | None = None,
                            progress_cb=None, cancel_cb=None) -> dict | None:
-    """ボリュームを CT DICOM シリーズとして out_dir に書き出す。
+    """CT DICOM シリーズとして書き出し、要約を返す (キャンセル時は書きかけを消して None)。
 
-    threshold を指定すると、この HU 未満のボクセルを空気 (-1024 HU) に置き換えて
-    書き出す (骨だけのボリュームを渡したい場合)。None なら素のまま。
-    書き出し結果の要約を返す。キャンセル時は None (書きかけのファイルは削除する)。
+    threshold を指定すると、この HU 未満のボクセルを空気 (-1024 HU) にする。
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -130,8 +107,7 @@ def export_volume_to_dicom(volume: Volume, out_dir,
     meta = volume.meta or {}
     now = datetime.datetime.now()
     date_str, time_str = now.strftime("%Y%m%d"), now.strftime("%H%M%S")
-    series_uid = generate_uid()
-    frame_uid = generate_uid()
+    series_uid, frame_uid = generate_uid(), generate_uid()
     # 同じ検査にぶら下げたいので StudyInstanceUID は引き継ぐ
     study_uid = meta.get("study_uid") or generate_uid()
     description = series_description or default_description(volume)
@@ -141,55 +117,47 @@ def export_volume_to_dicom(volume: Volume, out_dir,
     sx, sy, sz = (float(v) for v in volume.spacing)
 
     ds = Dataset()
-    ds.SpecificCharacterSet = CHARSET
-    # --- 患者 (元シリーズから引き継ぐ) ---------------------------------
-    ds.PatientName = meta.get("patient_name") or "ANONYMOUS"
-    ds.PatientID = meta.get("patient_id") or "UNKNOWN"
-    ds.PatientBirthDate = meta.get("patient_birth_date") or ""
-    ds.PatientSex = meta.get("patient_sex") or ""
-    # --- 検査 (同じ検査にぶら下げる) -----------------------------------
-    ds.StudyInstanceUID = study_uid
-    ds.StudyDate = meta.get("study_date") or date_str
-    ds.StudyTime = meta.get("study_time") or time_str
-    ds.StudyID = meta.get("study_id") or "1"
-    ds.StudyDescription = meta.get("study_description") or ""
-    ds.AccessionNumber = meta.get("accession_number") or ""
-    # --- シリーズ (新規採番) -------------------------------------------
-    ds.Modality = "CT"
-    ds.SeriesInstanceUID = series_uid
-    ds.SeriesNumber = int(series_number or DERIVED_SERIES_NUMBER_BASE + 1)
-    ds.SeriesDescription = description
-    ds.FrameOfReferenceUID = frame_uid
-    ds.PositionReferenceIndicator = ""
-    # --- 画像 -----------------------------------------------------------
-    ds.SOPClassUID = CTImageStorage
-    ds.ImageType = ["DERIVED", "SECONDARY", "AXIAL"]   # 元データそのものではない
-    ds.DerivationDescription = _derivation_text(volume)
-    ds.ContentDate = date_str
-    ds.ContentTime = time_str
-    ds.AcquisitionNumber = 1
-    ds.ImagesInAcquisition = int(nz)
-    # ImageOrientationPatient = [行方向余弦 (i 軸), 列方向余弦 (j 軸)]
-    ds.ImageOrientationPatient = [float(v) for v in direction[:, 0]] + \
-        [float(v) for v in direction[:, 1]]
-    # PixelSpacing は [行間隔(y), 列間隔(x)] の順である点に注意
-    ds.PixelSpacing = [sy, sx]
-    ds.SliceThickness = sz
-    ds.SpacingBetweenSlices = sz
-    ds.Rows, ds.Columns = int(ny), int(nx)
-    ds.SamplesPerPixel = 1
-    ds.PhotometricInterpretation = "MONOCHROME2"
-    ds.BitsAllocated = 16
-    ds.BitsStored = 16
-    ds.HighBit = 15
-    ds.PixelRepresentation = 0                  # 符号なし + intercept
-    ds.RescaleIntercept = STORED_INTERCEPT
-    ds.RescaleSlope = STORED_SLOPE
-    ds.RescaleType = "HU"
-    ds.WindowCenter = DEFAULT_WINDOW_CENTER
-    ds.WindowWidth = DEFAULT_WINDOW_WIDTH
-    ds.SOPInstanceUID = ds.InstanceNumber = ds.SliceLocation = None
-    ds.ImagePositionPatient = None
+    for key, value in {
+        "SpecificCharacterSet": CHARSET,
+        # 患者 (元シリーズから引き継ぐ)
+        "PatientName": meta.get("patient_name") or "ANONYMOUS",
+        "PatientID": meta.get("patient_id") or "UNKNOWN",
+        "PatientBirthDate": meta.get("patient_birth_date") or "",
+        "PatientSex": meta.get("patient_sex") or "",
+        # 検査 (同じ検査にぶら下げる)
+        "StudyInstanceUID": study_uid,
+        "StudyDate": meta.get("study_date") or date_str,
+        "StudyTime": meta.get("study_time") or time_str,
+        "StudyID": meta.get("study_id") or "1",
+        "StudyDescription": meta.get("study_description") or "",
+        "AccessionNumber": meta.get("accession_number") or "",
+        # シリーズ (新規採番)
+        "Modality": "CT", "SeriesInstanceUID": series_uid,
+        "SeriesNumber": int(series_number or DERIVED_SERIES_NUMBER_BASE + 1),
+        "SeriesDescription": description, "FrameOfReferenceUID": frame_uid,
+        "PositionReferenceIndicator": "",
+        # 画像 (元データそのものではないので DERIVED)
+        "SOPClassUID": CTImageStorage, "ImageType": ["DERIVED", "SECONDARY", "AXIAL"],
+        "DerivationDescription": _derivation_text(volume),
+        "ContentDate": date_str, "ContentTime": time_str,
+        "AcquisitionNumber": 1, "ImagesInAcquisition": int(nz),
+        # [行方向余弦 (i 軸), 列方向余弦 (j 軸)]
+        "ImageOrientationPatient": [float(v) for v in direction[:, 0]]
+        + [float(v) for v in direction[:, 1]],
+        "PixelSpacing": [sy, sx],           # [行間隔(y), 列間隔(x)] の順
+        "SliceThickness": sz, "SpacingBetweenSlices": sz,
+        "Rows": int(ny), "Columns": int(nx), "SamplesPerPixel": 1,
+        "PhotometricInterpretation": "MONOCHROME2",
+        "BitsAllocated": 16, "BitsStored": 16, "HighBit": 15,
+        "PixelRepresentation": 0,           # 符号なし + intercept
+        "RescaleIntercept": STORED_INTERCEPT, "RescaleSlope": STORED_SLOPE,
+        "RescaleType": "HU",
+        "WindowCenter": DEFAULT_WINDOW_CENTER, "WindowWidth": DEFAULT_WINDOW_WIDTH,
+        # スライスごとに入れ直す
+        "SOPInstanceUID": None, "InstanceNumber": None, "SliceLocation": None,
+        "ImagePositionPatient": None,
+    }.items():
+        setattr(ds, key, value)
     fm = FileMetaDataset()
     fm.MediaStorageSOPClassUID = CTImageStorage
     fm.MediaStorageSOPInstanceUID = fm.ImplementationClassUID = "1"   # 仮の値
@@ -239,19 +207,11 @@ def export_volume_to_dicom(volume: Volume, out_dir,
 
     if progress_cb:
         progress_cb(100, "DICOM の書き出しが完了しました")
-    return {
-        "folder": str(out_dir),
-        "files": len(paths),
-        "slices": nz,
-        "series_uid": series_uid,
-        "study_uid": study_uid,
-        "frame_of_reference": frame_uid,
-        "series_description": description,
-        "total_bytes": sum(p.stat().st_size for p in paths),
-        "spacing": (sx, sy, sz),
-        "shape_xyz": volume.shape_xyz,
-        "thresholded": threshold is not None,
-    }
+    return {"folder": str(out_dir), "files": len(paths), "slices": nz,
+            "series_uid": series_uid, "study_uid": study_uid,
+            "frame_of_reference": frame_uid, "series_description": description,
+            "total_bytes": sum(p.stat().st_size for p in paths), "spacing": (sx, sy, sz),
+            "shape_xyz": volume.shape_xyz, "thresholded": threshold is not None}
 
 
 def _encode(elem) -> bytes:
@@ -306,10 +266,8 @@ def _abandon(pending, paths) -> None:
     wait(pending)
     pending.clear()
     for p in paths:
-        try:
+        with suppress(OSError):
             p.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def read_back_volume(folder, scratch_dir=None):

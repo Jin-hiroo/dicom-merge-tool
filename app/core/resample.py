@@ -1,10 +1,6 @@
-"""共通グリッドへのリサンプルとボリューム融合。
+"""共通グリッドへのリサンプルとボリューム融合 (「結合」の本体)。
 
-「結合」の本体。位置合わせ済みの 2 つのボリュームを、患者座標系に
-軸平行な共通グリッド上でボクセル単位に融合し、新しい Volume を返す。
-
-メモリ対策として出力 Z スラブ単位で処理し、結果は memmap に直接書く。
-出力全体を RAM に持たないので 500 スライス超でも安全。
+患者座標系に軸平行なグリッド上で Z スラブ単位に融合し、memmap に直接書く。
 """
 from __future__ import annotations
 
@@ -26,10 +22,8 @@ from app.core.volume import Volume, new_memmap
 class Sampler:
     """1 つのボリュームを出力グリッドへ線形補間で取り出す。
 
-    vtkImageReslice の DirectionMatrix 対応はバージョン差があるため頼らず、
-    origin=0 / 単位方向の画像を使い、真のアフィンは行列側へ折り込む。
-    有効領域 (入力の内側) は reslice が出すステンシルから得る。全 255 の
-    ボリュームを別に補間して判定するのと同じ結果で、補間は半分で済む。
+    DirectionMatrix には頼らず origin=0 / 単位方向の画像を使い、アフィンは行列側へ折り込む。
+    有効領域は reslice のステンシルから得る (全 255 のボリュームを補間するのと同じ結果)。
     """
 
     def __init__(self, volume: Volume, grid: dict,
@@ -72,43 +66,25 @@ class Sampler:
         return vals, mask.reshape(shape).view(bool)
 
 
-# ----------------------------------------------------------------------
-def compute_output_grid(fixed: Volume, moving: Volume,
-                        transform: np.ndarray | None = None,
+def compute_output_grid(fixed: Volume, moving: Volume, transform: np.ndarray | None = None,
                         spacing_override=None,
                         budget_bytes: int = config.MAX_VOLUME_BYTES) -> dict:
-    """融合結果を載せる軸平行グリッドを決める。
-
-    spacing は既定で「細かいほう」を採用し、予算超過なら収まるまで粗くする。
-    """
-    fb = fixed.world_bounds()
-    mb = moving.world_bounds(transform)
+    """融合結果を載せる軸平行グリッド。spacing は細かいほうで、予算超過なら粗くする。"""
+    fb, mb = fixed.world_bounds(), moving.world_bounds(transform)
     bounds = np.stack([np.minimum(fb[0], mb[0]), np.maximum(fb[1], mb[1])])
-
-    if spacing_override is not None:
-        spacing = np.asarray(spacing_override, float)
-    else:
-        spacing = np.minimum(np.asarray(fixed.spacing, float),
-                             np.asarray(moving.spacing, float))
+    spacing = (np.asarray(spacing_override, float) if spacing_override is not None
+               else np.minimum(np.asarray(fixed.spacing, float),
+                               np.asarray(moving.spacing, float)))
     spacing, dims, adjusted, scale = fit_spacing_to_budget(
         bounds, spacing, budget_bytes=budget_bytes, itemsize=2)
-
-    note = ""
-    if adjusted:
-        note = (f"メモリ上限のため出力解像度を "
-                f"({spacing[0]:.3f}, {spacing[1]:.3f}, {spacing[2]:.3f}) mm "
-                f"に調整しました (元の {scale:.2f} 倍)")
-    return {
-        "origin": tuple(float(v) for v in bounds[0]),
-        "spacing": tuple(float(v) for v in spacing),
-        "dims": tuple(int(v) for v in dims),
-        "bounds": bounds,
-        "adjusted": adjusted,
-        "note": note,
-        "bytes": volume_bytes((dims[2], dims[1], dims[0]), 2),
-        "fixed_bounds": fb,
-        "moving_bounds": mb,
-    }
+    note = (f"メモリ上限のため出力解像度を "
+            f"({spacing[0]:.3f}, {spacing[1]:.3f}, {spacing[2]:.3f}) mm "
+            f"に調整しました (元の {scale:.2f} 倍)") if adjusted else ""
+    return {"origin": tuple(float(v) for v in bounds[0]),
+            "spacing": tuple(float(v) for v in spacing),
+            "dims": tuple(int(v) for v in dims), "bounds": bounds, "adjusted": adjusted,
+            "note": note, "bytes": volume_bytes((dims[2], dims[1], dims[0]), 2),
+            "fixed_bounds": fb, "moving_bounds": mb}
 
 
 def describe_grid(grid: dict) -> str:
@@ -118,26 +94,17 @@ def describe_grid(grid: dict) -> str:
             f"{sx:.3f} x {sy:.3f} x {sz:.3f} mm / {human(grid['bytes'])}")
 
 
-# ----------------------------------------------------------------------
-def merge_volumes(fixed: Volume, moving: Volume,
-                  transform: np.ndarray | None = None,
-                  mode: str = blend_mod.MODE_FEATHER,
-                  spacing_override=None,
-                  scratch_dir=None,
-                  name: str | None = None,
+def merge_volumes(fixed: Volume, moving: Volume, transform: np.ndarray | None = None,
+                  mode: str = blend_mod.MODE_FEATHER, spacing_override=None,
+                  scratch_dir=None, name: str | None = None,
                   progress_cb=None, cancel_cb=None) -> tuple[Volume | None, dict]:
-    """2 つのボリュームを融合し、新しい Volume を返す。
-
-    Returns (volume | None, info)。キャンセル時は (None, info)。
-    """
-    grid = compute_output_grid(fixed, moving, transform,
-                               spacing_override=spacing_override)
+    """2 つのボリュームを融合する。Returns (volume, info)、キャンセル時は (None, info)。"""
+    progress_cb = progress_cb or (lambda *_: None)
+    grid = compute_output_grid(fixed, moving, transform, spacing_override=spacing_override)
     nx, ny, nz = grid["dims"]
-    if progress_cb:
-        progress_cb(0, f"出力グリッド: {describe_grid(grid)}")
+    progress_cb(0, f"出力グリッド: {describe_grid(grid)}")
 
-    sample_a = Sampler(fixed, grid)
-    sample_b = Sampler(moving, grid, transform)
+    sample_a, sample_b = Sampler(fixed, grid), Sampler(moving, grid, transform)
     # feather 用の 1 次元 ramp を継ぎ目の軸に沿って用意する
     axis, lo, hi, a_first = blend_mod.seam_axis(grid["fixed_bounds"],
                                                 grid["moving_bounds"])
@@ -150,12 +117,9 @@ def merge_volumes(fixed: Volume, moving: Volume,
                 cancelled = True
                 break
             z1 = min(z0 + slab - 1, nz - 1)
-            if progress_cb:
-                progress_cb(int(z0 / max(nz, 1) * 100),
-                            f"ボリュームを融合中… {z0}/{nz} スライス")
-            weights = None
-            if mode == blend_mod.MODE_FEATHER:
-                weights = _slab_weights(axis, lo, hi, a_first, grid, z0, z1)
+            progress_cb(int(z0 / max(nz, 1) * 100), f"ボリュームを融合中… {z0}/{nz} スライス")
+            weights = (_slab_weights(axis, lo, hi, a_first, grid, z0, z1)
+                       if mode == blend_mod.MODE_FEATHER else None)
             blend_mod.blend_slab(*sample_a.slab(z0, z1), *sample_b.slab(z0, z1),
                                  mode=mode, weights_b=weights, out=out[z0:z1 + 1])
         out.flush()
@@ -171,20 +135,15 @@ def merge_volumes(fixed: Volume, moving: Volume,
         del out
         Path(path).unlink(missing_ok=True)
         return None, info
-    if progress_cb:
-        progress_cb(100, "融合が完了しました")
+    progress_cb(100, "融合が完了しました")
 
     # 結合を重ねても患者・検査の同一性が失われないよう Fixed 側から引き継ぐ。
     # DICOM 書き出しのときにここが空だと、別患者のデータに見えてしまう。
     meta = {k: fixed.meta.get(k) or moving.meta.get(k, "") for k in PATIENT_STUDY_FIELDS}
-    meta.update({
-        "merged_from": [fixed.name, moving.name],
-        "source_names": (list(fixed.meta.get("source_names", [fixed.name]))
-                         + list(moving.meta.get("source_names", [moving.name]))),
-        "blend_mode": mode,
-        "overlap_mm": info["overlap_mm"],
-        "seam_axis": info["seam_axis"],
-    })
+    meta.update(merged_from=[fixed.name, moving.name],
+                source_names=(list(fixed.meta.get("source_names", [fixed.name]))
+                              + list(moving.meta.get("source_names", [moving.name]))),
+                blend_mode=mode, overlap_mm=info["overlap_mm"], seam_axis=info["seam_axis"])
     merged = Volume(array=out, spacing=grid["spacing"], origin=grid["origin"],
                     direction=np.eye(3), name=name or f"{fixed.name} + {moving.name}",
                     meta=meta, path=Path(path))
@@ -203,15 +162,9 @@ def _slab_weights(axis: int, lo: float, hi: float, a_first: bool,
     return blend_mod.feather_weights(coords, lo, hi, a_first).reshape(shape)
 
 
-# ----------------------------------------------------------------------
-# 2D 直交スライスのサンプリング (位置合わせ補助ビュー用)
-# ----------------------------------------------------------------------
-# 出力の (u, v, w) をどの世界軸に割り当てるか。w がスライス法線。
-_PLANE_AXES = {
-    2: (0, 1, 2),   # axial   : u=x, v=y, w=z
-    1: (0, 2, 1),   # coronal : u=x, v=z, w=y
-    0: (1, 2, 0),   # sagittal: u=y, v=z, w=x
-}
+# 2D 直交スライス: 出力の (u, v, w) に割り当てる世界軸 (w が法線)。
+# axial: u=x, v=y / coronal: u=x, v=z / sagittal: u=y, v=z
+_PLANE_AXES = {2: (0, 1, 2), 1: (0, 2, 1), 0: (1, 2, 0)}
 
 
 def plane_extent(bounds: np.ndarray, axis: int) -> tuple:
@@ -224,10 +177,7 @@ def plane_extent(bounds: np.ndarray, axis: int) -> tuple:
 def sample_plane(volume: Volume, axis: int, position: float,
                  bounds: np.ndarray, width: int, height: int,
                  world_transform: np.ndarray | None = None):
-    """任意の直交平面上でボリュームをサンプルし (値, 有効マスク) を返す。
-
-    2D 重ね合わせビュー用。1 枚ぶんなので毎フレーム呼んでも軽い。
-    """
+    """直交平面上でボリュームをサンプルし (値, 有効マスク) を返す (2D 重ね合わせビュー用)。"""
     min_u, max_u, min_v, max_v = plane_extent(bounds, axis)
     su = (max_u - min_u) / max(width - 1, 1)
     sv = (max_v - min_v) / max(height - 1, 1)
