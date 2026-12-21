@@ -98,15 +98,16 @@ Extra equality checks done along the way:
 
 - VTK SMP backend: `import app.core.meshing` switches VTK's SMP backend to STDThread for the
   whole process. Outputs checked identical; it also affects any other VTK SMP filter the UI runs.
-- DICOM export error path: base left the partly written file of the slice that failed;
-  now every file of the export is removed. Cancel behaves as before.
+- DICOM export stages all slices before publishing them in order. A write failure or cancellation
+  removes only this run's temporary files. If a replacement fails, earlier replacements stand
+  and later destinations remain untouched.
 - Removed helpers nothing calls (checked app/ui, app/main.py, macos/ and both test trees):
   `RigidTransform.clone`, `RigidTransform.inverse_matrix`, `transform.AXES` / `ROT_AXES` /
   `AXIS_LABELS`, `segment.mask_stats`, `Volume.is_axis_aligned`, `volume.cleanup_scratch`,
   `memory.check_total`, and the ASCII branch of `write_stl` (export always wrote binary).
 - UI strings with an em dash keep identical text through `\u2014` escapes in the source.
 
-## Tests
+## Tests before review
 
 - upstream `tests`: 45 passed (base: 79, of which 74 in scope; the in-scope tests were consolidated into
   fewer, parametrised tests with every base assertion kept).
@@ -116,7 +117,7 @@ Extra equality checks done along the way:
   test_move_gizmo, test_timeline and test_view_cube crash with a VTK OpenGL access violation
   here (no display on Windows), exactly as at base.
 
-## Line counts
+## Line counts before review
 
 Scope: app/core, app/workers, run.py, upstream tests minus test_series_panel.py, gui_drive.py,
 preview_mode_drive.py, smoke_qt_vtk.py. Counted with `wc -l` style totals (blank lines included).
@@ -124,11 +125,25 @@ preview_mode_drive.py, smoke_qt_vtk.py. Counted with `wc -l` style totals (blank
 | | total lines | non-blank lines |
 |---|---|---|
 | base 02cad6c | 3728 | 3026 |
-| now | 2606 | 2156 |
+| before review | 2606 | 2156 |
 | change | -30.1% | -28.7% |
 
-The 30% target is met on total lines. `bench/bench_core.py` (new, 411 lines) and this note are
+The initial changes met the 30% target on total lines. `bench/bench_core.py` and this note are
 outside the scope and not counted.
+
+## Review round 2
+
+- Parallel DICOM writers use exclusive temporary files. Tests cover a blocked first destination
+  and cancellation while writes drain, with existing files in both cases.
+- Mixed integer and float pixel elements go through pydicom, including double precision.
+- Downsampling uses the actual slab depth. All 1,944 shape and factor comparisons with
+  `02cad6c` matched, including errors for undersized in-plane dimensions.
+- Windows, best of five against `02cad6c`: load 2.895 to 1.976 s (1.47x), DICOM export
+  2.673 to 1.290 s (2.07x). All fingerprints matched, including the exact bytes of
+  401 DICOM files with fixed UIDs and clock.
+- Upstream passed all 73 tests. The Windows wrapper rerun passed 260 with only the two
+  known updater failures. A named-view persistence test failed once, then passed in
+  isolation on both builds and in the full rerun.
 
 ## Left for the parent
 
