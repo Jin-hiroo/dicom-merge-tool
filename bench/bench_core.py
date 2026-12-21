@@ -364,7 +364,8 @@ def run(data: Path, out: Path, repeat: int, only: set | None) -> None:
     import app
     out.write_text(json.dumps({"app": str(Path(app.__file__).parent),
                                "times": times, "fingerprints": fps,
-                               "repeat": repeat}, indent=1, ensure_ascii=False))
+                               "repeat": repeat}, indent=1, ensure_ascii=False),
+                   encoding="utf-8")
     gc.collect()
     shutil.rmtree(work, ignore_errors=True)
 
@@ -378,7 +379,10 @@ def compare(a: Path, b: Path) -> int:
             print(f"{k:16s} {t0:9.3f} {t1:9.3f} {t0 / t1:7.2f}x {100 * (1 - t1 / t0):8.1f}%")
     bad = 0
     for k, v in ra["fingerprints"].items():
-        same = rb["fingerprints"].get(k) == v
+        if k not in rb["fingerprints"]:
+            print(f"output {k:16s} not run")
+            continue
+        same = rb["fingerprints"][k] == v
         bad += not same
         print(f"output {k:16s} {'identical' if same else 'DIFFERENT'}")
     return 1 if bad else 0
