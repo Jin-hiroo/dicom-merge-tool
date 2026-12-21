@@ -215,7 +215,7 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
             if not _publish(paths, created, out_dir, run_id, cancel_cb):
                 _abandon(pending, created)
                 return None
-        except Exception:
+        except BaseException:
             _abandon(pending, created)
             raise
 
@@ -277,25 +277,24 @@ def _stored_pixels(hu_slice, threshold) -> np.ndarray:
 
 def _publish(paths: dict, created: set, out_dir: Path, run_id: str, cancel_cb) -> bool:
     """一時ファイルを出力先へ順に移す。中断なら False、失敗なら例外。
-    どちらの場合も、この実行で置いたファイルを消し、元からあったファイルを戻す。"""
-    done = []  # (出力先, 退避先 or None, 置いたか)
+    どちらの場合も (割り込みでも)、この実行で置いたファイルを消し、元からあったファイルを戻す。"""
+    done = []  # (出力先, 一時ファイル, 退避先 or None)。名前を変える前に積む
+    ok = False
     try:
         for k, (path, temp) in enumerate(paths.items()):
             if cancel_cb and cancel_cb():
-                _restore(done)
                 return False
-            backup = None
-            if path.is_file():
-                backup = out_dir / f".{run_id}.{k}.bak"
+            backup = out_dir / f".{run_id}.{k}.bak" if path.is_file() else None
+            done.append((path, temp, backup))
+            if backup is not None:
                 os.replace(path, backup)
-            done.append([path, backup, False])
             os.replace(temp, path)
-            done[-1][2] = True
             created.discard(temp)
-    except BaseException:
-        _restore(done)
-        raise
-    for _, backup, _ in done:
+        ok = True
+    finally:
+        if not ok:
+            _restore(done)
+    for _, _, backup in done:
         if backup is not None:
             with suppress(OSError):
                 backup.unlink()
@@ -303,12 +302,18 @@ def _publish(paths: dict, created: set, out_dir: Path, run_id: str, cancel_cb) -
 
 
 def _restore(done) -> None:
-    for path, backup, placed in reversed(done):
-        with suppress(OSError):
-            if placed:
-                path.unlink(missing_ok=True)
-            if backup is not None:
-                os.replace(backup, path)
+    """ファイルの実際の状態を見て戻す。戻せなかったものがあれば例外で知らせる。"""
+    errors = []
+    for path, temp, backup in reversed(done):
+        try:
+            if backup is not None and backup.exists():
+                os.replace(backup, path)        # 置いた分があればそれごと元に戻す
+            elif not temp.exists():
+                path.unlink(missing_ok=True)    # 一時ファイルが移った = この実行が置いた
+        except OSError as e:
+            errors.append(e)
+    if errors:
+        raise errors[0]
 
 
 def _abandon(pending, paths) -> None:

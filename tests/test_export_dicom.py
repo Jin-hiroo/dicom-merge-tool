@@ -120,24 +120,43 @@ def _existing(folder, names):
     return old
 
 
-def test_cancel_while_publishing_restores_files(merged, tmp_path):
+@pytest.mark.parametrize("names", [("IM00001.dcm", "IM00002.dcm", "IM00003.dcm"),
+                                   ("IM00002.dcm", "IM00003.dcm")])
+def test_cancel_while_publishing_restores_files(merged, tmp_path, names):
     """置き換えの途中で中断しても、置いた分を消して元のファイルを戻すこと。"""
-    old = _existing(tmp_path, ("IM00001.dcm", "IM00002.dcm", "IM00003.dcm"))
+    old = _existing(tmp_path, names)
     first = tmp_path / "IM00001.dcm"
-    assert export_dicom.export_volume_to_dicom(
-        merged, tmp_path, cancel_cb=lambda: first.read_bytes() != b"IM00001.dcm") is None
+    placed = lambda: first.is_file() and first.read_bytes() != b"IM00001.dcm"  # noqa: E731
+    assert export_dicom.export_volume_to_dicom(merged, tmp_path, cancel_cb=placed) is None
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == old
 
 
-def test_publish_failure_midway_restores_files(merged, tmp_path):
+@pytest.mark.parametrize("calls", [1, 2, 3])      # 退避の直後 / 置いた直後 / 2 枚目の退避の直後
+def test_interrupt_while_publishing_restores_files(merged, tmp_path, monkeypatch, calls):
+    """名前の変更の合間で割り込まれても、元のファイルを戻し一時ファイルも残さないこと。"""
+    old = _existing(tmp_path, ("IM00001.dcm", "IM00002.dcm"))
+    replace, count = export_dicom.os.replace, itertools.count(1)
+
+    def flaky(src, dst):
+        replace(src, dst)
+        if next(count) == calls:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(export_dicom.os, "replace", flaky)
+    with pytest.raises(KeyboardInterrupt):
+        export_dicom.export_volume_to_dicom(merged, tmp_path)
+    monkeypatch.undo()
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == old
+
+
+@pytest.mark.parametrize("names", [("IM00001.dcm", "IM00003.dcm"), ("IM00003.dcm",)])
+def test_publish_failure_midway_restores_files(merged, tmp_path, names):
     """途中の書き出し先で失敗しても、先に置いた分を消して元のファイルを戻すこと。"""
-    old = _existing(tmp_path, ("IM00001.dcm", "IM00003.dcm"))
+    old = _existing(tmp_path, names)
     (tmp_path / "IM00002.dcm").mkdir()
     with pytest.raises((PermissionError, IsADirectoryError)):
         export_dicom.export_volume_to_dicom(merged, tmp_path)
     assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == old
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
-        "IM00001.dcm", "IM00002.dcm", "IM00003.dcm"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted({*names, "IM00002.dcm"})
 
 
 def test_failure_keeps_existing_files(merged, tmp_path, monkeypatch):
