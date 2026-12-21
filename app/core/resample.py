@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -158,7 +159,8 @@ def merge_volumes(fixed: Volume, moving: Volume,
             blend_mod.blend_slab(*sample_a.slab(z0, z1), *sample_b.slab(z0, z1),
                                  mode=mode, weights_b=weights, out=out[z0:z1 + 1])
         out.flush()
-    except Exception:
+    except Exception as exc:
+        traceback.clear_frames(exc.__traceback__)     # memmap のビューを放す (Windows)
         del out
         Path(path).unlink(missing_ok=True)
         raise
