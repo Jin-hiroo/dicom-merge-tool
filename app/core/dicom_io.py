@@ -219,6 +219,7 @@ def _pixels(ds, ny: int, nx: int) -> np.ndarray:
     正しいときだけバッファを直接読む (速い)。それ以外は pixel_array に任せる (欠ければ例外)。"""
     ts = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
     if (ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian) and "PixelData" in ds
+            and "FloatPixelData" not in ds and "DoubleFloatPixelData" not in ds
             and ds.get("SamplesPerPixel") == 1 and ds.get("BitsAllocated") == 16
             and ds.get("BitsStored") in range(1, 17) and ds.get("PixelRepresentation") in (0, 1)
             and ds.get("PhotometricInterpretation") in ("MONOCHROME1", "MONOCHROME2")
