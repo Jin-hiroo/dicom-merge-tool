@@ -1,46 +1,31 @@
 """剛体変換の検証。"""
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pytest
 
-from app.core.transform import RigidTransform, UndoStack, initial_placement
+from app.core.transform import RigidTransform, UndoStack, initial_placement, inv44
 
 
-def test_identity():
+@pytest.mark.parametrize("kw, point, expected", [
+    ({}, (1.0, 2.0, 3.0), (1.0, 2.0, 3.0)),
+    ({"tx": 3.0, "ty": -2.0, "tz": 7.5}, (1.0, 1.0, 1.0), (4.0, -1.0, 8.5)),
+    # 中心まわりに回る = 中心点が動かない
+    ({"rz": 90.0, "center": (10.0, 20.0, 30.0)}, (10.0, 20.0, 30.0), (10.0, 20.0, 30.0)),
+    ({"rz": 90.0}, (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+])
+def test_matrix_moves_points(kw, point, expected):
+    m = RigidTransform(**kw).matrix()
+    assert np.allclose((m @ [*point, 1.0])[:3], expected, atol=1e-9)
+
+
+def test_rotation_stays_orthonormal_and_inverts():
     assert np.allclose(RigidTransform().matrix(), np.eye(4))
-
-
-def test_translation():
-    m = RigidTransform(tx=3.0, ty=-2.0, tz=7.5).matrix()
-    p = np.array([1.0, 1.0, 1.0, 1.0])
-    assert np.allclose((m @ p)[:3], [4.0, -1.0, 8.5])
-
-
-def test_rotation_is_about_center():
-    """中心まわりに回ること = 中心点が動かないこと。"""
-    center = (10.0, 20.0, 30.0)
-    t = RigidTransform(rz=90.0, center=center)
-    m = t.matrix()
-    p = np.array([*center, 1.0])
-    assert np.allclose((m @ p)[:3], center, atol=1e-9)
-
-
-def test_rotation_90_degrees():
-    t = RigidTransform(rz=90.0, center=(0.0, 0.0, 0.0))
-    out = (t.matrix() @ np.array([1.0, 0.0, 0.0, 1.0]))[:3]
-    assert np.allclose(out, [0.0, 1.0, 0.0], atol=1e-9)
-
-
-def test_inverse_round_trip():
-    t = RigidTransform(tx=5, ty=-3, tz=2, rx=10, ry=-20, rz=35,
-                       center=(1.0, 2.0, 3.0))
-    assert np.allclose(t.matrix() @ t.inverse_matrix(), np.eye(4), atol=1e-9)
-
-
-def test_rotation_stays_orthonormal():
-    t = RigidTransform(rx=33, ry=-77, rz=125)
+    t = RigidTransform(tx=5, ty=-3, tz=2, rx=33, ry=-77, rz=125, center=(1.0, 2.0, 3.0))
     r = t.matrix()[:3, :3]
     assert np.allclose(r @ r.T, np.eye(3), atol=1e-9)
     assert np.isclose(np.linalg.det(r), 1.0)
+    assert np.allclose(t.matrix() @ inv44(t.matrix()), np.eye(4), atol=1e-9)
 
 
 def test_undo_redo():
@@ -59,43 +44,19 @@ def test_initial_placement_centroid(volumes):
     assert np.allclose(va.center_world(), vb.center_world(m), atol=1e-6)
 
 
-def test_inv44_matches_numpy():
-    """解析的な逆行列が np.linalg.inv と一致すること。"""
-    from app.core.transform import inv44
+def test_inv44_matches_numpy_and_rejects_singular():
     rng = np.random.default_rng(0)
     for _ in range(20):
         m = np.eye(4)
-        m[:3, :3] = rng.normal(size=(3, 3))
-        m[:3, 3] = rng.normal(size=3)
-        if abs(np.linalg.det(m[:3, :3])) < 1e-6:
-            continue
-        assert np.allclose(inv44(m), np.linalg.inv(m), atol=1e-9)
+        m[:3] = rng.normal(size=(3, 4))
+        if abs(np.linalg.det(m[:3, :3])) > 1e-6:
+            assert np.allclose(inv44(m), np.linalg.inv(m), atol=1e-9)
+    with pytest.raises(np.linalg.LinAlgError):
+        inv44(np.diag([0.0, 0.0, 0.0, 1.0]))
 
 
 def test_inv44_avoids_lapack_in_thread():
-    """★ QThread 内で落ちないこと (SIGBUS 再発防止の回帰テスト)。
-
-    np.linalg.inv は 4x4 でも OpenBLAS の並列 LAPACK を通り、QThread の
-    既定スタックを溢れさせて SIGBUS になる。inv44 は LAPACK を通らない。
-    """
-    import threading
-    from app.core.transform import inv44
-    out = {}
-
-    def job():
-        m = np.eye(4)
-        m[:3, 3] = [1.0, 2.0, 3.0]
-        out["r"] = inv44(m)
-
-    t = threading.Thread(target=job)
-    t.start()
-    t.join()
-    assert np.allclose(out["r"][:3, 3], [-1.0, -2.0, -3.0])
-
-
-def test_inv44_rejects_singular():
-    from app.core.transform import inv44
-    m = np.eye(4)
-    m[:3, :3] = 0.0
-    with pytest.raises(np.linalg.LinAlgError):
-        inv44(m)
+    """★ スレッド内で落ちないこと (np.linalg.inv は QThread の既定スタックで SIGBUS になる)。"""
+    with ThreadPoolExecutor(1) as pool:
+        r = pool.submit(inv44, RigidTransform(tx=1.0, ty=2.0, tz=3.0).matrix()).result()
+    assert np.allclose(r[:3, 3], [-1.0, -2.0, -3.0])
