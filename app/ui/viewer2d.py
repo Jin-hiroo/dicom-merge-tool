@@ -6,10 +6,10 @@ mm 精度の追い込みができない。Fixed をグレースケール、Movin
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
-
-from app.core import resample
 
 PLANES = [("Axial (横断)", 2), ("Coronal (冠状)", 1), ("Sagittal (矢状)", 0)]
 RENDER_SIZE = 420
@@ -37,10 +37,9 @@ class SliceCanvas(QtWidgets.QLabel):
         self._rescale()
 
     def _rescale(self):
-        if self._pixmap is None:
-            return
-        self.setPixmap(self._pixmap.scaled(self.size(), QtCore.Qt.KeepAspectRatio,
-                                           QtCore.Qt.SmoothTransformation))
+        if self._pixmap is not None:
+            self.setPixmap(self._pixmap.scaled(self.size(), QtCore.Qt.KeepAspectRatio,
+                                               QtCore.Qt.SmoothTransformation))
 
 
 class Viewer2D(QtWidgets.QWidget):
@@ -55,6 +54,11 @@ class Viewer2D(QtWidgets.QWidget):
         self._bounds = None
         self._overlay_alpha = 0.55
         self._window = (-200.0, 1200.0)     # 骨に合わせた表示ウィンドウ
+        self._gray_lut = None
+        # (役割, 軸) -> (ボリューム, 条件, 結果)。閾値や濃さだけの変更では再サンプルしない
+        self._samples = {}
+        self._hold = 0
+        self._dirty = False
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -100,6 +104,9 @@ class Viewer2D(QtWidgets.QWidget):
         self._fixed, self._moving = fixed, moving
         self._threshold = float(threshold)
         self._bounds = self._combined_bounds()
+        # 使わなくなったボリュームを掴み続けない
+        current = {"fixed": fixed, "moving": moving}
+        self._samples = {k: v for k, v in self._samples.items() if v[0] is current[k[0]]}
         # 単体表示のときに「Moving = 赤」と出ていると紛らわしい
         single = moving is None
         self.hint.setText("単体表示" if single else "Fixed = グレー / Moving = 赤")
@@ -117,6 +124,7 @@ class Viewer2D(QtWidgets.QWidget):
 
     def clear(self):
         self._fixed = self._moving = self._bounds = None
+        self._samples.clear()
         for canvas in self._canvases.values():
             canvas.set_image(None)
 
@@ -125,19 +133,31 @@ class Viewer2D(QtWidgets.QWidget):
         self.refresh()
 
     def _combined_bounds(self):
-        boxes = []
-        if self._fixed is not None:
-            boxes.append(self._fixed.world_bounds())
-        if self._moving is not None:
-            boxes.append(self._moving.world_bounds(self._transform))
+        boxes = [v.world_bounds(t) for v, t in ((self._fixed, None),
+                                                 (self._moving, self._transform))
+                 if v is not None]
         if not boxes:
             return None
-        lo = np.min([b[0] for b in boxes], axis=0)
-        hi = np.max([b[1] for b in boxes], axis=0)
-        return np.stack([lo, hi])
+        return np.stack([np.min([b[0] for b in boxes], axis=0),
+                         np.max([b[1] for b in boxes], axis=0)])
+
+    @contextmanager
+    def hold_refresh(self):
+        """この間の refresh() を、抜けるときの 1 回にまとめる。"""
+        self._hold += 1
+        try:
+            yield
+        finally:
+            self._hold -= 1
+            if not self._hold and self._dirty:
+                self._dirty = False
+                self.refresh()
 
     # ------------------------------------------------------------------
     def refresh(self):
+        if self._hold:
+            self._dirty = True
+            return
         if self._fixed is None:
             return
         axis = PLANES[self.tabs.currentIndex()][1]
@@ -146,51 +166,73 @@ class Viewer2D(QtWidgets.QWidget):
             return
         self._bounds = bounds
 
+        from app.core import resample
         frac = self._sliders[axis].value() / 100.0
         position = bounds[0][axis] + (bounds[1][axis] - bounds[0][axis]) * frac
-
         min_u, max_u, min_v, max_v = resample.plane_extent(bounds, axis)
         aspect = (max_v - min_v) / max(max_u - min_u, 1e-6)
-        width = RENDER_SIZE
-        height = max(16, min(int(RENDER_SIZE * aspect), 1024))
+        size = (RENDER_SIZE, max(16, min(int(RENDER_SIZE * aspect), 1024)))
+        geometry = (axis, position, bounds.tobytes(), size)
 
         try:
-            f_vals, f_mask = resample.sample_plane(
-                self._fixed, axis, position, bounds, width, height, None)
+            f_vals, f_mask = self._sample("fixed", self._fixed, geometry, None)
         except Exception:      # noqa: BLE001 - 描画は失敗しても致命的ではない
             return
-
-        rgb = self._to_grayscale(f_vals, f_mask)
-
+        gray = self._to_grayscale(f_vals, f_mask)
+        rgb = np.dstack([gray, gray, gray])
         if self._moving is not None:
             try:
-                m_vals, m_mask = resample.sample_plane(
-                    self._moving, axis, position, bounds, width, height,
-                    self._transform)
-                rgb = self._overlay_red(rgb, m_vals, m_mask)
+                m_vals, m_mask = self._sample("moving", self._moving, geometry,
+                                              self._transform)
+                self._overlay_red(rgb, gray, m_vals, m_mask)
             except Exception:  # noqa: BLE001
                 pass
-
         self._canvases[axis].set_image(self._to_qimage(rgb))
+
+    def _sample(self, role, volume, geometry, transform):
+        """resample.sample_plane の結果を、同じ条件なら使い回す。"""
+        from app.core import resample
+        key = geometry + (None if transform is None
+                          else np.asarray(transform, float).tobytes(),)
+        cached = self._samples.get((role, geometry[0]))
+        if cached is not None and cached[0] is volume and cached[1] == key:
+            return cached[2]
+        axis, position, _, (width, height) = geometry
+        result = resample.sample_plane(volume, axis, position, self._bounds,
+                                       width, height, transform)
+        # 次の呼び出し側が書き換えても壊れないよう、読み取り専用にして控える
+        for arr in result:
+            arr.flags.writeable = False
+        self._samples[(role, axis)] = (volume, key, result)
+        return result
 
     # ------------------------------------------------------------------
     def _to_grayscale(self, vals, mask) -> np.ndarray:
         lo, hi = self._window
-        g = np.clip((vals.astype(np.float32) - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
-        g = (g * 255).astype(np.uint8)
+        if vals.dtype != np.int16:
+            g = np.clip((vals.astype(np.float32) - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+            g = (g * 255).astype(np.uint8)
+        else:
+            if self._gray_lut is None or self._gray_lut[0] != self._window:
+                # int16 の全値について、表示ウィンドウでの濃さを一度だけ計算しておく
+                hu = np.arange(65536, dtype=np.uint16).view(np.int16).astype(np.float32)
+                g = np.clip((hu - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+                self._gray_lut = (self._window, (g * 255).astype(np.uint8))
+            g = self._gray_lut[1][vals.view(np.uint16)]
         g[~mask] = 0
-        return np.dstack([g, g, g])
+        return g
 
-    def _overlay_red(self, rgb, vals, mask) -> np.ndarray:
+    def _overlay_red(self, rgb, gray, vals, mask):
+        """閾値以上の Moving を赤く重ねる (rgb を書き換える)。"""
         hit = mask & (vals >= self._threshold)
         if not np.any(hit):
-            return rgb
+            return
         a = float(self._overlay_alpha)
-        out = rgb.astype(np.float32)
-        out[hit, 0] = out[hit, 0] * (1 - a) + 255.0 * a
-        out[hit, 1] = out[hit, 1] * (1 - a)
-        out[hit, 2] = out[hit, 2] * (1 - a)
-        return np.clip(out, 0, 255).astype(np.uint8)
+        level = np.arange(256, dtype=np.float32)
+        red = np.clip(level * (1 - a) + 255.0 * a, 0, 255).astype(np.uint8)
+        other = np.clip(level * (1 - a), 0, 255).astype(np.uint8)
+        g = gray[hit]
+        rgb[hit] = np.stack([red[g], other[g], other[g]], axis=-1)
 
     @staticmethod
     def _to_qimage(rgb: np.ndarray) -> QtGui.QImage:

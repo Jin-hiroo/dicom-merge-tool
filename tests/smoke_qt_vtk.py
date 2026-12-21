@@ -14,9 +14,8 @@ from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 
 def build_window():
     win = QtWidgets.QMainWindow()
-    win.setWindowTitle("head3Dv1 smoke test — Qt + VTK")
+    win.setWindowTitle("head3Dv1 smoke test: Qt + VTK")
     win.resize(640, 480)
-
     frame = QtWidgets.QFrame()
     layout = QtWidgets.QVBoxLayout(frame)
     layout.setContentsMargins(0, 0, 0, 0)
@@ -27,15 +26,12 @@ def build_window():
     renderer = vtk.vtkRenderer()
     renderer.SetBackground(0.12, 0.13, 0.16)
     vtk_widget.GetRenderWindow().AddRenderer(renderer)
-
     # 目視でも自動でも判定しやすいよう、色の付いた球と立方体を置く
-    for src, pos, color in (
-        (vtk.vtkSphereSource(), (-0.8, 0, 0), (0.30, 0.78, 0.90)),
-        (vtk.vtkCubeSource(), (0.8, 0, 0), (0.92, 0.88, 0.78)),
-    ):
-        if isinstance(src, vtk.vtkSphereSource):
-            src.SetThetaResolution(32)
-            src.SetPhiResolution(32)
+    sphere = vtk.vtkSphereSource()
+    sphere.SetThetaResolution(32)
+    sphere.SetPhiResolution(32)
+    for src, pos, color in ((sphere, (-0.8, 0, 0), (0.30, 0.78, 0.90)),
+                            (vtk.vtkCubeSource(), (0.8, 0, 0), (0.92, 0.88, 0.78))):
         src.Update()
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputConnection(src.GetOutputPort())
@@ -44,16 +40,14 @@ def build_window():
         actor.SetPosition(*pos)
         actor.GetProperty().SetColor(*color)
         renderer.AddActor(actor)
-
     renderer.ResetCamera()
     return win, vtk_widget, renderer
 
 
-def capture(vtk_widget, path):
-    rw = vtk_widget.GetRenderWindow()
-    rw.Render()
+def capture(render_window, path):
+    render_window.Render()
     grabber = vtk.vtkWindowToImageFilter()
-    grabber.SetInput(rw)
+    grabber.SetInput(render_window)
     grabber.ReadFrontBufferOff()
     grabber.Update()
     writer = vtk.vtkPNGWriter()
@@ -68,24 +62,22 @@ def main():
     args = ap.parse_args()
 
     app = QtWidgets.QApplication(sys.argv)
-    win, vtk_widget, renderer = build_window()
+    win, vtk_widget, _ = build_window()
     win.show()
     vtk_widget.Initialize()
     vtk_widget.Start()
-
     rw = vtk_widget.GetRenderWindow()
     print("Qt platform :", app.platformName())
     print("VTK version :", vtk.VTK_VERSION)
 
     if args.capture:
         def done():
-            print("OpenGL       :", rw.ReportCapabilities().splitlines()[0]
-                  if rw.ReportCapabilities() else "(unknown)")
-            capture(vtk_widget, args.capture)
+            caps = rw.ReportCapabilities()
+            print("OpenGL       :", caps.splitlines()[0] if caps else "(unknown)")
+            capture(rw, args.capture)
             print("captured ->", args.capture)
             app.quit()
         QtCore.QTimer.singleShot(1200, done)
-
     return app.exec_()
 
 
