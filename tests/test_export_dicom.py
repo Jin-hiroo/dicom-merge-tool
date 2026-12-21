@@ -113,6 +113,33 @@ def test_publish_failure_keeps_later_files(merged, tmp_path):
     assert first.is_dir() and second.read_bytes() == b"original"
 
 
+def _existing(folder, names):
+    old = {folder / n: n.encode() for n in names}
+    for p, data in old.items():
+        p.write_bytes(data)
+    return old
+
+
+def test_cancel_while_publishing_restores_files(merged, tmp_path):
+    """置き換えの途中で中断しても、置いた分を消して元のファイルを戻すこと。"""
+    old = _existing(tmp_path, ("IM00001.dcm", "IM00002.dcm", "IM00003.dcm"))
+    first = tmp_path / "IM00001.dcm"
+    assert export_dicom.export_volume_to_dicom(
+        merged, tmp_path, cancel_cb=lambda: first.read_bytes() != b"IM00001.dcm") is None
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == old
+
+
+def test_publish_failure_midway_restores_files(merged, tmp_path):
+    """途中の書き出し先で失敗しても、先に置いた分を消して元のファイルを戻すこと。"""
+    old = _existing(tmp_path, ("IM00001.dcm", "IM00003.dcm"))
+    (tmp_path / "IM00002.dcm").mkdir()
+    with pytest.raises((PermissionError, IsADirectoryError)):
+        export_dicom.export_volume_to_dicom(merged, tmp_path)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == old
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "IM00001.dcm", "IM00002.dcm", "IM00003.dcm"]
+
+
 def test_failure_keeps_existing_files(merged, tmp_path, monkeypatch):
     """書き出しに失敗しても、この呼び出しが開いていない既存ファイルは消さないこと。"""
     old = {tmp_path / n: n.encode() for n in ("IM00001.dcm", "IM00002.dcm", "keep.txt")}
