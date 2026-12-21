@@ -60,9 +60,7 @@ class TaskRunner(QtCore.QObject):
         self._thread: QtCore.QThread | None = None
         self._worker: Worker | None = None
 
-    @property
-    def busy(self) -> bool:
-        return self._thread is not None and self._thread.isRunning()
+    busy = property(lambda self: self._thread is not None and self._thread.isRunning())
 
     def start(self, worker: Worker) -> bool:
         if self.busy:

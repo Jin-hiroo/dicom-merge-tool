@@ -158,7 +158,8 @@ def _slice_spacing(projections: np.ndarray, ref) -> tuple[float, bool, str]:
     return abs(median), True, ""
 
 
-def load_series(info: SeriesInfo, scratch_dir=None, progress_cb=None, cancel_cb=None) -> Volume | None:
+def load_series(info: SeriesInfo, scratch_dir=None,
+                progress_cb=None, cancel_cb=None) -> Volume | None:
     """シリーズを HU の int16 memmap として読み込み Volume を返す (キャンセル時は None)。"""
     nz, ny, nx = info.shape_zyx
     if nz == 0 or ny == 0 or nx == 0:

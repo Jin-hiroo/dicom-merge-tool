@@ -30,9 +30,7 @@ class SurfaceMetric:
         f = self._fixed_pts
         self._fixed_bounds = np.stack([f.min(axis=0), f.max(axis=0)]) if len(f) else None
 
-    @property
-    def ready(self) -> bool:
-        return self._tree is not None and len(self._moving_pts) > 0
+    ready = property(lambda self: self._tree is not None and len(self._moving_pts) > 0)
 
     def evaluate(self, transform: np.ndarray | None = None) -> dict:
         """変換後の Moving 表面と Fixed 表面の距離。非重複部は無関係なので重複領域の点だけを見る。"""
