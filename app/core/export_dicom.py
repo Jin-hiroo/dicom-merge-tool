@@ -211,10 +211,10 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
                 if not pending:
                     break
                 pending.popleft().result()
-            # 全スライスが揃ってから順に置き換える。失敗時は残った一時ファイルだけ消す。
-            for path, temp in paths.items():
-                os.replace(temp, path)
-                created.remove(temp)
+            # 全スライスが揃ってから順に置き換える。中断・失敗なら置き換えた分を戻す。
+            if not _publish(paths, created, out_dir, run_id, cancel_cb):
+                _abandon(pending, created)
+                return None
         except Exception:
             _abandon(pending, created)
             raise
@@ -273,6 +273,42 @@ def _stored_pixels(hu_slice, threshold) -> np.ndarray:
         out += np.uint16(-int(STORED_INTERCEPT))
         return out
     return np.clip(hu - int(STORED_INTERCEPT), 0, STORED_MAX).astype(np.uint16)
+
+
+def _publish(paths: dict, created: set, out_dir: Path, run_id: str, cancel_cb) -> bool:
+    """一時ファイルを出力先へ順に移す。中断なら False、失敗なら例外。
+    どちらの場合も、この実行で置いたファイルを消し、元からあったファイルを戻す。"""
+    done = []  # (出力先, 退避先 or None, 置いたか)
+    try:
+        for k, (path, temp) in enumerate(paths.items()):
+            if cancel_cb and cancel_cb():
+                _restore(done)
+                return False
+            backup = None
+            if path.is_file():
+                backup = out_dir / f".{run_id}.{k}.bak"
+                os.replace(path, backup)
+            done.append([path, backup, False])
+            os.replace(temp, path)
+            done[-1][2] = True
+            created.discard(temp)
+    except BaseException:
+        _restore(done)
+        raise
+    for _, backup, _ in done:
+        if backup is not None:
+            with suppress(OSError):
+                backup.unlink()
+    return True
+
+
+def _restore(done) -> None:
+    for path, backup, placed in reversed(done):
+        with suppress(OSError):
+            if placed:
+                path.unlink(missing_ok=True)
+            if backup is not None:
+                os.replace(backup, path)
 
 
 def _abandon(pending, paths) -> None:
