@@ -245,7 +245,8 @@ def _fill(parts, ds) -> bytes:
 
 
 def _write_slice(path: Path, head: bytes, hu_slice, threshold, created: set) -> None:
-    pixels = _stored_pixels(hu_slice, threshold)
+    # 連続でないボリューム (転置など) も tobytes() と同じ C 順で書く
+    pixels = np.ascontiguousarray(_stored_pixels(hu_slice, threshold))
     with open(path, "wb") as f:
         created.add(path)
         f.write(head)
