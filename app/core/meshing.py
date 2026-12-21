@@ -5,10 +5,17 @@ vtkMarchingCubes ではなく vtkFlyingEdges3D を使う (同じ結果でより�
 """
 from __future__ import annotations
 
+import os
+
 import vtk
 
 from app import config
 from app.core.volume import Volume
+
+# VTK の SMP は既定で逐次実行。FlyingEdges・平滑化・法線を全コアで回す
+# (出力は逐次と同じ。進捗コールバックは呼び出し元スレッドから来る)
+if "VTK_SMP_BACKEND_IN_USE" not in os.environ:
+    vtk.vtkSMPTools.SetBackend("STDThread")
 
 
 def attach_progress(vtk_filter, progress_cb, cancel_cb, label: str,
