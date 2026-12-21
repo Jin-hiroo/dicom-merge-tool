@@ -503,6 +503,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.series_panel.entries.clear()
         self.viewer3d.clear()
         self._meshes.clear()
+        self._metric_source = None
         self._set_preview_entry(None)
         entries = [SeriesEntry(title=rec["title"], role=rec.get("role", ""),
                                merged=bool(rec.get("merged")), meta=rec.get("meta", {}),
@@ -621,6 +622,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _drop_mesh(self, key: str):
         self._meshes.pop(key, None)
         self.viewer3d.remove_surface(key)
+        if key != PREVIEW_KEY:
+            self._metric_source = None        # 捨てた面を掴み続けない
 
     def on_roles_changed(self):
         for role in (ROLE_FIXED, ROLE_MOVING):
@@ -812,6 +815,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         key = result["role"]
         self._meshes[key] = result
+        if key != PREVIEW_KEY:
+            self._metric_source = None        # 差し替えた古い面を掴み続けない
         opacity = {
             ROLE_FIXED: config.OPACITY_FIXED,
             ROLE_MOVING: self.moving_opacity.value() / 100.0,
@@ -866,7 +871,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _surface_metric(self, fixed, moving):
         """重なり誤差の KD 木。同じ 2 つの面から作ったものがあれば使い回す。"""
         if fixed is None or moving is None:
-            self._metric_source = None        # 捨てた面を掴み続けない
+            self._metric_source = None
             return None
         src = self._metric_source
         if (src is not None and src[0] is fixed["poly"] and src[1] is moving["poly"]

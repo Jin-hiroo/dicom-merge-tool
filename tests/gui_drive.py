@@ -195,6 +195,7 @@ def check_preview_mode(window):
     assert window._export_target() is sp.by_role(ROLE_FIXED), "★書き出し対象が Fixed に戻らない"
     assert mp.merge_btn.isEnabled(), "★結合が有効に戻らない"
     print(f"    戻り: 重なり誤差 {metric:.3f} mm と視点は往復前と一致、書き出し対象は Fixed")
+    shot(window, "02c_back_to_align")
 
 
 def main():

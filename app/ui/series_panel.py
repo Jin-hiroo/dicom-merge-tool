@@ -260,6 +260,8 @@ class SeriesPanel(QtWidgets.QGroupBox):
         entry = self.current_entry()
         if entry is None:
             return
+        # メニューの間にプレビューが切り替わっても、開いた時点の色を初期値にする
+        current = color_for_key(entry, self.display_key(entry))
         menu = QtWidgets.QMenu(self)
         for name, rgb in config.SERIES_COLOR_PRESETS:
             menu.addAction(color_icon(rgb, 14), name).setData(tuple(rgb))
@@ -273,7 +275,6 @@ class SeriesPanel(QtWidgets.QGroupBox):
         if chosen is reset_act:
             self._apply_color(None)
         elif chosen is custom_act:
-            current = color_for_key(entry, self.display_key(entry))
             c = QtWidgets.QColorDialog.getColor(
                 QtGui.QColor.fromRgbF(*current), self, "表示色を選択")
             if c.isValid():

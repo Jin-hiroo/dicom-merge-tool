@@ -34,15 +34,17 @@ def test_redraws_do_not_signal_selection(app):
     p.deleteLater()
 
 
-@pytest.mark.parametrize("titles, row, expected, current", [
-    ("AB", 1, [1, 0], "A"),     # 選んでいた行が消えたら、選ばれているシリーズが変わるので知らせる
-    ("AB", 0, [0], "B"),        # A を選んだまま A を消すと B が選ばれる
-    ("A", 0, [-1], None),       # 最後の 1 件を消すと選択なしを知らせる
+@pytest.mark.parametrize("titles, row, before, after, current", [
+    ("AB", 1, [1], [0], "A"),   # 選んでいた行が消えたら、選ばれているシリーズが変わるので知らせる
+    ("AB", 0, [], [0], "B"),    # A を選んだまま A を消すと B が選ばれる
+    ("A", 0, [], [-1], None),   # 最後の 1 件を消すと選択なしを知らせる
 ])
-def test_selection_signals_when_entry_changes(app, titles, row, expected, current):
+def test_selection_signals_when_entry_changes(app, titles, row, before, after, current):
     p, seen = _panel(titles)
     p.list.setCurrentRow(row)
+    assert seen == before
+    seen.clear()
     p.remove_entry(row)
-    assert seen == expected
+    assert seen == after
     assert getattr(p.current_entry(), "title", None) == current
     p.deleteLater()
