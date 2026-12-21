@@ -3,10 +3,11 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tests.make_phantom import build     # noqa: E402
+from app.core import blend, dicom_io, resample      # noqa: E402
+from app.core.transform import RigidTransform       # noqa: E402
+from tests.make_phantom import build                # noqa: E402
 
 
 @pytest.fixture(scope="session")
@@ -22,7 +23,19 @@ def scratch(tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def volumes(phantom, scratch):
-    from app.core import dicom_io
-    a = dicom_io.scan_folder(phantom["folder_a"])[0]
-    b = dicom_io.scan_folder(phantom["folder_b"])[0]
-    return (dicom_io.load_series(a, scratch), dicom_io.load_series(b, scratch))
+    return tuple(dicom_io.load_series(dicom_io.scan_folder(phantom[k])[0], scratch)
+                 for k in ("folder_a", "folder_b"))
+
+
+@pytest.fixture(scope="session")
+def truth(phantom):
+    """B を正解の位置へ戻す 4x4。"""
+    c = phantom["correction"]
+    return RigidTransform(tx=c[0], ty=c[1], tz=c[2]).matrix()
+
+
+@pytest.fixture(scope="session")
+def merged(volumes, truth, scratch):
+    """正解の変換で feather 融合した結果 (書き出し・セッションの試験で共有する)。"""
+    return resample.merge_volumes(*volumes, truth, mode=blend.MODE_FEATHER,
+                                  scratch_dir=scratch)[0]

@@ -1,107 +1,51 @@
 """メッシュ化・指標・STL 書出しの検証。"""
-import numpy as np
+import time
+
+import pytest
+import vtk
 
 from app.core import meshing, metrics
 from app.core.export_stl import write_stl
-from app.core.transform import RigidTransform
 
 
-def test_preview_surface_respects_triangle_budget(volumes):
+def test_preview_surface(volumes, tmp_path):
+    """プレビューは速く、ボリュームの内側に収まり、STL に書いて読み戻せること。"""
     va, _ = volumes
+    t0 = time.time()
     poly, factor, small = meshing.preview_surface(va, 250)
-    assert poly.GetNumberOfPolys() > 0
-    assert factor >= 1
-    assert small.nbytes <= va.nbytes
-
-
-def test_surface_bounds_match_volume(volumes):
-    va, _ = volumes
-    poly, _, _ = meshing.preview_surface(va, 250)
-    b = poly.GetBounds()
-    vb = va.world_bounds()
-    # 骨は円柱 (半径 40mm) なので、ボリューム全体より内側に収まる
+    assert time.time() - t0 < 5.0, "プレビューが遅すぎる"
+    assert poly.GetNumberOfPolys() > 0 and factor >= 1 and small.nbytes <= va.nbytes
+    b, vb = poly.GetBounds(), va.world_bounds()
     assert b[0] >= vb[0][0] - 2 and b[1] <= vb[1][0] + 2
     assert b[4] >= vb[0][2] - 2 and b[5] <= vb[1][2] + 2
 
-
-def test_export_surface_smooths_and_decimates(volumes):
-    va, _ = volumes
-    poly = meshing.export_surface(va, 250, target_triangles=5000,
-                                  smooth_iterations=10)
-    assert 0 < poly.GetNumberOfPolys() <= 7000
-
-
-def test_write_stl_roundtrip(volumes, tmp_path):
-    import vtk
-    va, _ = volumes
-    poly, _, _ = meshing.preview_surface(va, 250)
-    path = tmp_path / "out.stl"
-    stats = write_stl(poly, path)
-    assert path.exists() and stats["file_bytes"] > 84
-
+    stats = write_stl(poly, tmp_path / "out.stl")
+    assert stats["file_bytes"] > 84
     reader = vtk.vtkSTLReader()
-    reader.SetFileName(str(path))
+    reader.SetFileName(str(tmp_path / "out.stl"))
     reader.Update()
     assert reader.GetOutput().GetNumberOfPolys() == stats["triangles"]
 
 
-def test_surface_metric_improves_toward_truth(volumes, phantom):
-    """★ 手動位置合わせの指標が実際に機能するか。
+@pytest.mark.parametrize("target, smooth, high_quality, limit", [
+    (5000, 10, False, 7000), (3000, 10, False, 6000), (3000, 0, True, 6000)])
+def test_export_surface_decimates_to_target(volumes, target, smooth, high_quality, limit):
+    """間引きが効き (平滑化より先に行う)、目標付近に収まること。"""
+    poly = meshing.export_surface(volumes[0], 250, target_triangles=target,
+                                  smooth_iterations=smooth, high_quality=high_quality)
+    assert 0 < poly.GetNumberOfPolys() <= limit
 
-    正解の変換で誤差が最小になり、ズラすと悪化すること。
-    """
-    va, vb = volumes
-    fixed_poly, _, _ = meshing.preview_surface(va, 250)
-    moving_poly, _, _ = meshing.preview_surface(vb, 250)
-    metric = metrics.SurfaceMetric(fixed_poly, moving_poly)
+
+def test_metrics_peak_at_truth(volumes, truth):
+    """★ 正解の変換で表面誤差が最小・Dice が最大になり、ズラすと悪化すること。"""
+    (va, vb), good, off = volumes, truth, truth.copy()
+    off[2, 3] += 8.0
+    metric = metrics.SurfaceMetric(meshing.preview_surface(va, 250)[0],
+                                   meshing.preview_surface(vb, 250)[0])
     assert metric.ready
+    g, o, nothing = metric.evaluate(good), metric.evaluate(off), metric.evaluate(None)
+    assert g["n_overlap"] > 0 and g["mean_mm"] < 2.0
+    assert g["mean_mm"] < o["mean_mm"] and g["mean_mm"] < nothing["mean_mm"]
 
-    c = phantom["correction"]
-    good = metric.evaluate(RigidTransform(tx=c[0], ty=c[1], tz=c[2]).matrix())
-    off = metric.evaluate(RigidTransform(tx=c[0], ty=c[1], tz=c[2] + 8.0).matrix())
-    nothing = metric.evaluate(None)
-
-    assert good["n_overlap"] > 0
-    assert good["mean_mm"] < off["mean_mm"]
-    assert good["mean_mm"] < nothing["mean_mm"]
-    assert good["mean_mm"] < 2.0
-
-
-def test_dice_score_peaks_at_truth(volumes, phantom):
-    va, vb = volumes
-    c = phantom["correction"]
-    good = metrics.dice_score(va, vb, 250,
-                              RigidTransform(tx=c[0], ty=c[1], tz=c[2]).matrix())
-    off = metrics.dice_score(va, vb, 250,
-                             RigidTransform(tx=c[0], ty=c[1], tz=c[2] + 8).matrix())
-    assert good["dice"] > 0.95
-    assert good["dice"] > off["dice"]
-
-
-def test_preview_is_fast_path(volumes):
-    """プレビューは高速デシメータを使い、予算内なら間引かないこと。"""
-    import time
-    va, _ = volumes
-    t0 = time.time()
-    poly, _, _ = meshing.preview_surface(va, 250)
-    assert time.time() - t0 < 5.0, "プレビューが遅すぎる"
-    assert poly.GetNumberOfPolys() > 0
-
-
-def test_export_decimates_before_smoothing(volumes):
-    """間引きを平滑化より先に行うこと (逆順だと桁違いに遅い)。
-
-    目標三角形数を厳しくしても結果が目標付近に収まることで確認する。
-    """
-    va, _ = volumes
-    poly = meshing.export_surface(va, 250, target_triangles=3000,
-                                  smooth_iterations=10)
-    n = poly.GetNumberOfPolys()
-    assert 0 < n <= 6000, f"間引きが効いていない: {n}"
-
-
-def test_export_high_quality_option(volumes):
-    va, _ = volumes
-    poly = meshing.export_surface(va, 250, target_triangles=3000,
-                                  smooth_iterations=0, high_quality=True)
-    assert 0 < poly.GetNumberOfPolys() <= 6000
+    dice_good = metrics.dice_score(va, vb, 250, good)["dice"]
+    assert dice_good > 0.95 and dice_good > metrics.dice_score(va, vb, 250, off)["dice"]
