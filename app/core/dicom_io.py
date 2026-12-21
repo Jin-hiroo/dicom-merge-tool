@@ -6,17 +6,36 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pydicom
 from pydicom.errors import InvalidDicomError
+from pydicom.uid import ExplicitVRLittleEndian, ImplicitVRLittleEndian
 
 from app import config
 from app.core.volume import Volume, new_memmap
 
 log = logging.getLogger(__name__)
+
+# 患者・検査の同一性を保つために DICOM 書き出しまで引き継ぐ項目 (SeriesInfo の属性名)
+PATIENT_STUDY_FIELDS = ("patient_id", "patient_name", "patient_birth_date",
+                        "patient_sex", "study_uid", "study_date", "study_time",
+                        "study_id", "study_description", "accession_number")
+# 文字列で持つヘッダ項目: SeriesInfo の属性名 -> DICOM キーワード
+_TEXT_FIELDS = {
+    "description": "SeriesDescription", "modality": "Modality",
+    "patient_id": "PatientID", "patient_name": "PatientName",
+    "patient_birth_date": "PatientBirthDate", "patient_sex": "PatientSex",
+    "study_uid": "StudyInstanceUID", "study_date": "StudyDate",
+    "study_time": "StudyTime", "study_id": "StudyID",
+    "study_description": "StudyDescription", "accession_number": "AccessionNumber",
+    "frame_of_reference": "FrameOfReferenceUID",
+}
+# スライス読み込みのスレッド数。ファイル I/O と numpy の間は GIL が外れる
+_READ_THREADS = 4
 
 
 @dataclass
@@ -65,7 +84,6 @@ class SeriesInfo:
         return f"{desc} — {self.n_slices} スライス / {self.cols}x{self.rows}"
 
 
-# ----------------------------------------------------------------------
 def _as_floats(value, default):
     try:
         return tuple(float(v) for v in value)
@@ -82,7 +100,6 @@ def scan_folder(folder, progress_cb=None, cancel_cb=None) -> list[SeriesInfo]:
     paths = [p for p in folder.rglob("*") if p.is_file() and not p.name.startswith(".")]
     total = max(len(paths), 1)
     groups: dict[str, list] = {}
-    headers: dict[str, pydicom.Dataset] = {}
 
     for idx, path in enumerate(paths):
         if cancel_cb and cancel_cb():
@@ -97,21 +114,17 @@ def scan_folder(folder, progress_cb=None, cancel_cb=None) -> list[SeriesInfo]:
         if uid is None or not hasattr(ds, "PixelSpacing"):
             continue
         groups.setdefault(uid, []).append((path, ds))
-        headers.setdefault(uid, ds)
 
-    series: list[SeriesInfo] = []
-    for uid, items in groups.items():
-        info = _build_series(uid, folder, items, headers[uid])
-        if info is not None:
-            series.append(info)
-
+    series = [s for uid, items in groups.items()
+              if (s := _build_series(uid, folder, items)) is not None]
     series.sort(key=lambda s: (-s.n_slices, s.description))
     if progress_cb:
         progress_cb(100, f"{len(series)} 件のシリーズを検出しました")
     return series
 
 
-def _build_series(uid, folder, items, ref) -> SeriesInfo | None:
+def _build_series(uid, folder, items) -> SeriesInfo | None:
+    ref = items[0][1]
     iop = _as_floats(getattr(ref, "ImageOrientationPatient", None),
                      (1.0, 0.0, 0.0, 0.0, 1.0, 0.0))
     row_cos = np.array(iop[:3], float)
@@ -126,31 +139,19 @@ def _build_series(uid, folder, items, ref) -> SeriesInfo | None:
     # 法線方向への射影でソートする (InstanceNumber は信用しない)
     keyed = []
     for path, ds in items:
-        ipp = _as_floats(getattr(ds, "ImagePositionPatient", None), (0.0, 0.0, 0.0))
-        keyed.append((float(np.dot(np.array(ipp, float), n)), path, np.array(ipp, float)))
+        ipp = np.array(_as_floats(getattr(ds, "ImagePositionPatient", None),
+                                  (0.0, 0.0, 0.0)), float)
+        keyed.append((float(np.dot(ipp, n)), path, ipp))
     keyed.sort(key=lambda t: t[0])
 
-    projections = np.array([k[0] for k in keyed], float)
-    spacing_z, consistent, warn = _slice_spacing(projections, ref)
-
+    spacing_z, consistent, warn = _slice_spacing(
+        np.array([k[0] for k in keyed], float), ref)
     ps = _as_floats(getattr(ref, "PixelSpacing", None), (1.0, 1.0))
 
     return SeriesInfo(
         uid=uid,
         folder=Path(folder),
         files=[(k[0], k[1]) for k in keyed],
-        description=str(getattr(ref, "SeriesDescription", "") or ""),
-        modality=str(getattr(ref, "Modality", "") or ""),
-        patient_id=str(getattr(ref, "PatientID", "") or ""),
-        patient_name=str(getattr(ref, "PatientName", "") or ""),
-        patient_birth_date=str(getattr(ref, "PatientBirthDate", "") or ""),
-        patient_sex=str(getattr(ref, "PatientSex", "") or ""),
-        study_uid=str(getattr(ref, "StudyInstanceUID", "") or ""),
-        study_date=str(getattr(ref, "StudyDate", "") or ""),
-        study_time=str(getattr(ref, "StudyTime", "") or ""),
-        study_id=str(getattr(ref, "StudyID", "") or ""),
-        study_description=str(getattr(ref, "StudyDescription", "") or ""),
-        accession_number=str(getattr(ref, "AccessionNumber", "") or ""),
         rows=int(getattr(ref, "Rows", 0)),
         cols=int(getattr(ref, "Columns", 0)),
         pixel_spacing=(float(ps[0]), float(ps[1])),
@@ -159,16 +160,15 @@ def _build_series(uid, folder, items, ref) -> SeriesInfo | None:
         spacing_warning=warn,
         row_cosine=tuple(row_cos),
         col_cosine=tuple(col_cos),
-        origin=tuple(keyed[0][2]) if keyed else (0.0, 0.0, 0.0),
-        frame_of_reference=str(getattr(ref, "FrameOfReferenceUID", "") or ""),
+        origin=tuple(keyed[0][2]),
+        **{k: str(getattr(ref, kw, "") or "") for k, kw in _TEXT_FIELDS.items()},
     )
 
 
 def _slice_spacing(projections: np.ndarray, ref) -> tuple[float, bool, str]:
     """スライス間隔とその一貫性を判定する。"""
     if len(projections) < 2:
-        fallback = float(getattr(ref, "SliceThickness", 1.0) or 1.0)
-        return fallback, True, ""
+        return float(getattr(ref, "SliceThickness", 1.0) or 1.0), True, ""
     diffs = np.diff(projections)
     median = float(np.median(diffs))
     if abs(median) < 1e-9:
@@ -194,17 +194,30 @@ def load_series(info: SeriesInfo, scratch_dir=None,
 
     arr, path = new_memmap((nz, ny, nx), scratch_dir, prefix="series")
 
+    def read(k, fpath):
+        _read_hu_slice(fpath, ny, nx, arr[k])
+
+    cancelled = False
     try:
-        for k, (_, fpath) in enumerate(info.files):
-            if cancel_cb and cancel_cb():
-                arr.flush()
-                del arr
-                Path(path).unlink(missing_ok=True)
-                return None
-            if progress_cb and (k % 5 == 0 or k == nz - 1):
-                progress_cb(int((k + 1) / nz * 100),
-                            f"{info.description or 'シリーズ'} を読込中… {k + 1}/{nz}")
-            arr[k] = _read_hu_slice(fpath, ny, nx)
+        # 読み込みはスレッドに任せ、進捗とキャンセルはこのスレッドで順に見る
+        with ThreadPoolExecutor(_READ_THREADS) as pool:
+            jobs = [pool.submit(read, k, f) for k, (_, f) in enumerate(info.files)]
+            try:
+                for k, job in enumerate(jobs):
+                    cancelled = bool(cancel_cb and cancel_cb())
+                    if cancelled:
+                        break
+                    if progress_cb and (k % 5 == 0 or k == nz - 1):
+                        progress_cb(int((k + 1) / nz * 100),
+                                    f"{info.description or 'シリーズ'} を読込中… {k + 1}/{nz}")
+                    job.result()
+            finally:
+                for job in jobs:        # 中断・失敗時は残りを読まない
+                    job.cancel()
+        if cancelled:
+            del arr
+            Path(path).unlink(missing_ok=True)
+            return None
         arr.flush()
     except Exception:
         del arr
@@ -218,42 +231,48 @@ def load_series(info: SeriesInfo, scratch_dir=None,
     spacing = (float(info.pixel_spacing[1]),
                float(info.pixel_spacing[0]),
                float(info.slice_spacing))
-
-    return Volume(
-        array=arr,
-        spacing=spacing,
-        origin=tuple(float(v) for v in info.origin),
-        direction=direction,
-        name=info.description or f"Series {info.uid[-8:]}",
-        meta={
-            "series_uid": info.uid,
-            "modality": info.modality,
-            "frame_of_reference": info.frame_of_reference,
-            "n_slices": nz,
-            "spacing_warning": info.spacing_warning,
-            # DICOM 書き出しで患者・検査の同一性を保つために引き継ぐ
-            "patient_id": info.patient_id,
-            "patient_name": info.patient_name,
-            "patient_birth_date": info.patient_birth_date,
-            "patient_sex": info.patient_sex,
-            "study_uid": info.study_uid,
-            "study_date": info.study_date,
-            "study_time": info.study_time,
-            "study_id": info.study_id,
-            "study_description": info.study_description,
-            "accession_number": info.accession_number,
-        },
-        path=Path(path),
-    )
+    meta = {"series_uid": info.uid, "modality": info.modality,
+            "frame_of_reference": info.frame_of_reference, "n_slices": nz,
+            "spacing_warning": info.spacing_warning}
+    meta.update((k, getattr(info, k)) for k in PATIENT_STUDY_FIELDS)
+    return Volume(array=arr, spacing=spacing,
+                  origin=tuple(float(v) for v in info.origin),
+                  direction=direction,
+                  name=info.description or f"Series {info.uid[-8:]}",
+                  meta=meta, path=Path(path))
 
 
-def _read_hu_slice(path, ny, nx) -> np.ndarray:
+def _pixels(ds, ny: int, nx: int) -> np.ndarray:
+    """ds.pixel_array と同じ値。非圧縮 16bit 1 フレームはバッファを直接読む (速い)。"""
+    ts = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
+    if (ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian) and "PixelData" in ds
+            and ds.get("SamplesPerPixel", 1) == 1 and ds.get("BitsAllocated") == 16
+            and int(ds.get("NumberOfFrames") or 1) == 1
+            and (ds.get("Rows"), ds.get("Columns")) == (ny, nx)
+            and len(ds.PixelData) == ny * nx * 2):
+        px = np.frombuffer(ds.PixelData, "<i2" if ds.get("PixelRepresentation") else "<u2")
+        shift = 16 - int(ds.get("BitsStored") or 16)
+        if shift:   # pydicom と同じく、使っていない上位ビットを捨てる (符号付きは符号拡張)
+            px = np.right_shift(np.left_shift(px, shift), shift)
+        return px.reshape(ny, nx)
+    return ds.pixel_array
+
+
+def _read_hu_slice(path, ny, nx, out: np.ndarray) -> None:
+    """1 スライスを読み、HU (int16) にして out へ書く。"""
     ds = pydicom.dcmread(str(path))
-    px = ds.pixel_array
+    px = _pixels(ds, ny, nx)
     if px.shape != (ny, nx):
         raise ValueError(f"{Path(path).name}: スライス寸法が不一致 "
                          f"({px.shape} != {(ny, nx)})")
     slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
     intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
-    hu = px.astype(np.float32) * slope + intercept
-    return np.clip(hu, config.HU_MIN, config.HU_MAX).astype(np.int16)
+    if (slope == 1.0 and intercept.is_integer() and abs(intercept) <= 1 << 16
+            and px.dtype.kind in "iu" and px.dtype.itemsize <= 2):
+        # 16bit 整数 + 整数 intercept は float32 でも誤差なく表せるので、
+        # 整数のまま計算しても float32 経由と同じ値になる (そして速い)
+        hu = px.astype(np.int32)
+        hu += int(intercept)
+    else:
+        hu = px.astype(np.float32) * slope + intercept
+    out[...] = np.clip(hu, config.HU_MIN, config.HU_MAX, out=hu)
