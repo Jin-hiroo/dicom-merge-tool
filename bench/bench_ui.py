@@ -9,6 +9,7 @@ Windows では QT_QPA_PLATFORM=offscreen だと VTK が落ちるので、既定�
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import subprocess
@@ -225,10 +226,17 @@ def bench_actions(rounds):
         w.mode_tabs.setCurrentIndex(0)
     results["mode_round_trip"] = measure(app, counters, mode_round_trip, 3, rounds)
 
+    # 作業スレッドの結果と同じく、届くたびに別の面と縮小ボリュームになるよう 2 組を交互に渡す
+    m = w._meshes[ROLE_MOVING]
+    fresh = []
+    for _ in range(2):
+        poly = type(m["poly"])()
+        poly.DeepCopy(m["poly"])
+        fresh.append(dict(m, poly=poly, preview_volume=copy.copy(m["preview_volume"])))
+
     def mesh_arrival(i):
         w._mesh_queue = []
-        m = w._meshes[ROLE_MOVING]
-        w._on_mesh_done(dict(m))
+        w._on_mesh_done(dict(fresh[i % 2]))
     results["mesh_arrival"] = measure(app, counters, mesh_arrival, 3, rounds)
 
     w.runner.shutdown()

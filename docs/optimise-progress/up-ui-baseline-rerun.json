@@ -1,0 +1,74 @@
+{
+ "startup": {
+  "import_ms": 2103.3,
+  "construct_ms": 765.2,
+  "show_ms": 439.9,
+  "total_ms": 3644.2
+ },
+ "nudge": {
+  "ms": 273.3662699989509,
+  "renders": 1.0,
+  "samples": 2.0,
+  "paints": 38.8
+ },
+ "slice_slider": {
+  "ms": 61.54286999953911,
+  "renders": 0.0,
+  "samples": 2.0,
+  "paints": 10.9
+ },
+ "threshold": {
+  "ms": 43.01656000025105,
+  "renders": 0.0,
+  "samples": 2.0,
+  "paints": 19.8
+ },
+ "overlay_alpha": {
+  "ms": 34.35118999914266,
+  "renders": 0.0,
+  "samples": 2.0,
+  "paints": 11.8
+ },
+ "moving_opacity": {
+  "ms": 3.2699999981559813,
+  "renders": 1.0,
+  "samples": 0.0,
+  "paints": 7.0
+ },
+ "series_color": {
+  "ms": 16.360216667332377,
+  "renders": 1.0,
+  "samples": 0.0,
+  "paints": 8.0
+ },
+ "series_refresh": {
+  "ms": 13.441759999841452,
+  "renders": 0.0,
+  "samples": 0.0,
+  "paints": 8.0
+ },
+ "busy_cycle": {
+  "ms": 25.416649999291014,
+  "renders": 0.0,
+  "samples": 0.0,
+  "paints": 84.0
+ },
+ "clip_slider": {
+  "ms": 6.274850000045262,
+  "renders": 1.0,
+  "samples": 0.0,
+  "paints": 7.0
+ },
+ "mode_round_trip": {
+  "ms": 476.4561999957853,
+  "renders": 8.0,
+  "samples": 4.0,
+  "paints": 175.33333333333334
+ },
+ "mesh_arrival": {
+  "ms": 553.2308333398154,
+  "renders": 5.0,
+  "samples": 6.0,
+  "paints": 10.333333333333334
+ }
+}
