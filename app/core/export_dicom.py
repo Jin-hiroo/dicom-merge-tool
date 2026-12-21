@@ -302,7 +302,8 @@ def _publish(paths: dict, created: set, out_dir: Path, run_id: str, cancel_cb) -
 
 
 def _restore(done) -> None:
-    """ファイルの実際の状態を見て戻す。戻せなかったものがあれば例外で知らせる。"""
+    """ファイルの実際の状態を見て戻す。戻せなかったものがあれば例外で知らせる。
+    割り込み (Ctrl-C) も全部戻し終えてから伝える。"""
     errors = []
     for path, temp, backup in reversed(done):
         try:
@@ -310,10 +311,10 @@ def _restore(done) -> None:
                 os.replace(backup, path)        # 置いた分があればそれごと元に戻す
             elif not temp.exists():
                 path.unlink(missing_ok=True)    # 一時ファイルが移った = この実行が置いた
-        except OSError as e:
+        except BaseException as e:
             errors.append(e)
     if errors:
-        raise errors[0]
+        raise next((e for e in errors if not isinstance(e, OSError)), errors[0])
 
 
 def _abandon(pending, paths) -> None:
