@@ -200,7 +200,13 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
                                            volume.array[k], threshold, created))
                 while len(pending) > 2 * _WRITERS:
                     pending.popleft().result()
-            while pending:
+            while True:
+                # 書き終わるまで (成功を返す前も) 中断を見る。中断なら取り消して None を返す
+                if cancel_cb and cancel_cb():
+                    _abandon(pending, created)
+                    return None
+                if not pending:
+                    break
                 pending.popleft().result()
         except Exception:
             _abandon(pending, created)
