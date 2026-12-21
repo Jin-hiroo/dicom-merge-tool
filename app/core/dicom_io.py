@@ -35,6 +35,10 @@ _TEXT_FIELDS = {
 _READ_THREADS = 4
 
 
+class _Cancelled(Exception):
+    """load_series の中断 (後片付けを例外と同じ道で行う)。"""
+
+
 @dataclass
 class SeriesInfo:
     """ピクセルを読まずにヘッダだけで作るシリーズの要約。"""
@@ -166,7 +170,7 @@ def load_series(info: SeriesInfo, scratch_dir=None,
         raise ValueError("シリーズにスライスがありません")
 
     arr, path = new_memmap((nz, ny, nx), scratch_dir, prefix="series")
-    cancelled = False
+    jobs: list = []
     try:
         # 読み込みはスレッドに任せ、進捗とキャンセルはこのスレッドで順に見る
         with ThreadPoolExecutor(_READ_THREADS) as pool:
@@ -174,9 +178,8 @@ def load_series(info: SeriesInfo, scratch_dir=None,
                     for k, (_, f) in enumerate(info.files)]
             try:
                 for k, job in enumerate(jobs):
-                    cancelled = bool(cancel_cb and cancel_cb())
-                    if cancelled:
-                        break
+                    if cancel_cb and cancel_cb():
+                        raise _Cancelled
                     if progress_cb and (k % 5 == 0 or k == nz - 1):
                         progress_cb(int((k + 1) / nz * 100),
                                     f"{info.description or 'シリーズ'} を読込中… {k + 1}/{nz}")
@@ -184,16 +187,16 @@ def load_series(info: SeriesInfo, scratch_dir=None,
             finally:
                 for job in jobs:        # 中断・失敗時は残りを読まない
                     job.cancel()
-        if cancelled:
-            del arr
-            Path(path).unlink(missing_ok=True)
-            return None
         arr.flush()
     except Exception as exc:
-        # 読み込みスレッドのフレームが memmap を握ったままだと消せない (Windows)
-        traceback.clear_frames(exc.__traceback__)
+        # 失敗した読み込みのフレームが memmap のビューを握ったままだと消せない (Windows)
+        for e in [exc] + [j.exception() for j in jobs if j.done() and not j.cancelled()]:
+            if e is not None:
+                traceback.clear_frames(e.__traceback__)
         del arr
         Path(path).unlink(missing_ok=True)
+        if isinstance(exc, _Cancelled):
+            return None
         raise
 
     direction = np.stack([np.array(info.row_cosine, float),
