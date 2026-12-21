@@ -1,15 +1,23 @@
 """3D プレビュー。Qt ウィンドウに埋め込んだ VTK ビュー。
 
 制約1 により、描画は必ずこのウィジェット内で行う (オフスクリーンにしない)。
-
 位置合わせ中はメッシュを作り直さず、アクタの UserTransform だけを差し替える。
-GPU 側の行列が変わるだけなので、移動ボタン連打にも即座に追従する。
 """
 from __future__ import annotations
 
-import vtk
+from contextlib import contextmanager
+
+# vtk 全体の import は遅いので、使うモジュールだけ読む (下の 3 つは実装の登録用)
+import vtkmodules.vtkInteractionStyle  # noqa: F401
+import vtkmodules.vtkRenderingFreeType  # noqa: F401
+import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
 from PyQt5 import QtWidgets
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
+from vtkmodules.vtkCommonDataModel import vtkPlane
+from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
+from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget
+from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
+from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper, vtkRenderer
 
 from app import config
 
@@ -28,36 +36,29 @@ class Viewer3D(QtWidgets.QWidget):
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-
         self.interactor = QVTKRenderWindowInteractor(self)
         layout.addWidget(self.interactor)
 
-        self.renderer = vtk.vtkRenderer()
+        self.renderer = vtkRenderer()
         self.renderer.SetBackground(0.11, 0.12, 0.15)
         self.renderer.SetBackground2(0.17, 0.18, 0.22)
         self.renderer.GradientBackgroundOn()
         self.interactor.GetRenderWindow().AddRenderer(self.renderer)
+        self.interactor.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
 
-        style = vtk.vtkInteractorStyleTrackballCamera()
-        self.interactor.SetInteractorStyle(style)
-
-        self._actors: dict[str, vtk.vtkActor] = {}
-        self._clip_plane = vtk.vtkPlane()
+        self._actors: dict[str, vtkActor] = {}
+        self._clip_plane = vtkPlane()
         self._clip_enabled = False
+        self._hold = 0                  # hold_render() の入れ子の深さ
+        self._render_pending = False
 
-        self._orientation = self._make_orientation_widget()
-
-    # ------------------------------------------------------------------
-    def _make_orientation_widget(self):
-        axes = vtk.vtkAxesActor()
-        axes.SetXAxisLabelText("X")
-        axes.SetYAxisLabelText("Y")
-        axes.SetZAxisLabelText("Z")
-        widget = vtk.vtkOrientationMarkerWidget()
-        widget.SetOrientationMarker(axes)
-        widget.SetInteractor(self.interactor)
-        widget.SetViewport(0.0, 0.0, 0.16, 0.22)
-        return widget
+        axes = vtkAxesActor()
+        for axis in "XYZ":
+            getattr(axes, f"Set{axis}AxisLabelText")(axis)
+        self._orientation = vtkOrientationMarkerWidget()
+        self._orientation.SetOrientationMarker(axes)
+        self._orientation.SetInteractor(self.interactor)
+        self._orientation.SetViewport(0.0, 0.0, 0.16, 0.22)
 
     def initialize(self):
         """ウィンドウ表示後に呼ぶ (macOS では show() の後でないと失敗する)。"""
@@ -71,30 +72,25 @@ class Viewer3D(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------
     def set_surface(self, role: str, polydata, color=None, opacity: float = 1.0):
-        """role ("fixed"/"moving"/"merged") のサーフェスを差し替える。"""
+        """role ("fixed"/"moving"/"preview") のサーフェスを差し替える。"""
         self.remove_surface(role)
-        if polydata is None or polydata.GetNumberOfPoints() == 0:
-            self.render()
-            return
-
-        mapper = vtk.vtkPolyDataMapper()
-        mapper.SetInputData(polydata)
-        mapper.ScalarVisibilityOff()
-        if self._clip_enabled:
-            mapper.AddClippingPlane(self._clip_plane)
-
-        actor = vtk.vtkActor()
-        actor.SetMapper(mapper)
-        prop = actor.GetProperty()
-        prop.SetColor(*(color or config.COLOR_FIXED))
-        prop.SetOpacity(float(opacity))
-        prop.SetSpecular(0.25)
-        prop.SetSpecularPower(25)
-        prop.SetDiffuse(0.85)
-        prop.SetAmbient(0.18)
-
-        self.renderer.AddActor(actor)
-        self._actors[role] = actor
+        if polydata is not None and polydata.GetNumberOfPoints() > 0:
+            mapper = vtkPolyDataMapper()
+            mapper.SetInputData(polydata)
+            mapper.ScalarVisibilityOff()
+            if self._clip_enabled:
+                mapper.AddClippingPlane(self._clip_plane)
+            actor = vtkActor()
+            actor.SetMapper(mapper)
+            prop = actor.GetProperty()
+            prop.SetColor(*(color or config.COLOR_FIXED))
+            prop.SetOpacity(float(opacity))
+            prop.SetSpecular(0.25)
+            prop.SetSpecularPower(25)
+            prop.SetDiffuse(0.85)
+            prop.SetAmbient(0.18)
+            self.renderer.AddActor(actor)
+            self._actors[role] = actor
         self.render()
 
     def remove_surface(self, role: str):
@@ -111,47 +107,35 @@ class Viewer3D(QtWidgets.QWidget):
         return role in self._actors
 
     # ------------------------------------------------------------------
-    def set_transform(self, role: str, vtk_transform):
-        """★ 位置合わせの中核。メッシュ再構築なしで姿勢だけ更新する。"""
+    def _update(self, role: str, change):
         actor = self._actors.get(role)
-        if actor is None:
-            return
-        actor.SetUserTransform(vtk_transform)
-        self.render()
+        if actor is not None:
+            change(actor)
+            self.render()
+
+    def set_transform(self, role: str, vtk_transform):
+        """位置合わせの中核。メッシュ再構築なしで姿勢だけ更新する。"""
+        self._update(role, lambda a: a.SetUserTransform(vtk_transform))
 
     def set_visible(self, role: str, visible: bool):
-        actor = self._actors.get(role)
-        if actor is not None:
-            actor.SetVisibility(bool(visible))
-            self.render()
+        self._update(role, lambda a: a.SetVisibility(bool(visible)))
 
     def set_opacity(self, role: str, opacity: float):
-        actor = self._actors.get(role)
-        if actor is not None:
-            actor.GetProperty().SetOpacity(float(opacity))
-            self.render()
+        self._update(role, lambda a: a.GetProperty().SetOpacity(float(opacity)))
 
     def set_color(self, role: str, color):
-        actor = self._actors.get(role)
-        if actor is not None:
-            actor.GetProperty().SetColor(*color)
-            self.render()
+        self._update(role, lambda a: a.GetProperty().SetColor(*color))
 
-    # ------------------------------------------------------------------
     def set_clipping(self, enabled: bool, axis: int = 2, position: float | None = None):
         self._clip_enabled = bool(enabled)
         normal = [0.0, 0.0, 0.0]
         normal[axis] = 1.0
         self._clip_plane.SetNormal(*normal)
-
         bounds = self.renderer.ComputeVisiblePropBounds()
-        if position is None:
-            position = 0.5
         lo, hi = bounds[axis * 2], bounds[axis * 2 + 1]
         origin = [0.0, 0.0, 0.0]
-        origin[axis] = lo + (hi - lo) * float(position)
+        origin[axis] = lo + (hi - lo) * float(0.5 if position is None else position)
         self._clip_plane.SetOrigin(*origin)
-
         for actor in self._actors.values():
             mapper = actor.GetMapper()
             mapper.RemoveAllClippingPlanes()
@@ -167,11 +151,8 @@ class Viewer3D(QtWidgets.QWidget):
     def focus_on(self, role: str, view: str | None = None) -> bool:
         """指定したサーフェスが画面に収まるようカメラを合わせる。
 
-        別々に撮った CT は患者座標上で遠く離れていることがあり、単に表示
-        しただけでは画面外で「何も出ない」ように見えるため。
-
-        ``view`` を渡すとその方向から見る。CT は体軸 (Z) に長いので、
-        既定の Z 方向のままだと筒を真上から覗く形になり何も分からない。
+        別々に撮った CT は患者座標上で遠く離れていることがあるため。``view`` を
+        渡すとその方向から見る (CT は体軸に長く、既定の Z 方向では形が読めない)。
         """
         actor = self._actors.get(role)
         if actor is None:
@@ -179,13 +160,14 @@ class Viewer3D(QtWidgets.QWidget):
         bounds = actor.GetBounds()
         if bounds[1] < bounds[0]:
             return False
-        # 先に一度フィットして焦点と距離を確定させてから向きを変え、再フィットする
-        self.renderer.ResetCamera(bounds)
-        if view:
-            self.set_view(view)
+        # 一度フィットして焦点と距離を決めてから向きを変え、再フィットする
+        with self.hold_render():
             self.renderer.ResetCamera(bounds)
-        self.renderer.ResetCameraClippingRange()
-        self.render()
+            if view:
+                self.set_view(view)
+                self.renderer.ResetCamera(bounds)
+            self.renderer.ResetCameraClippingRange()
+            self.render()
         return True
 
     def set_view(self, name: str):
@@ -194,11 +176,8 @@ class Viewer3D(QtWidgets.QWidget):
             return
         direction, up = spec
         cam = self.renderer.GetActiveCamera()
-        focal = cam.GetFocalPoint()
-        dist = cam.GetDistance()
-        cam.SetPosition(focal[0] + direction[0] * dist,
-                        focal[1] + direction[1] * dist,
-                        focal[2] + direction[2] * dist)
+        focal, dist = cam.GetFocalPoint(), cam.GetDistance()
+        cam.SetPosition(*(f + d * dist for f, d in zip(focal, direction)))
         cam.SetViewUp(*up)
         self.renderer.ResetCameraClippingRange()
         self.render()
@@ -227,7 +206,23 @@ class Viewer3D(QtWidgets.QWidget):
         self.render()
         return True
 
+    # ------------------------------------------------------------------
+    @contextmanager
+    def hold_render(self):
+        """この間の render() を、抜けるときの 1 回にまとめる。"""
+        self._hold += 1
+        try:
+            yield
+        finally:
+            self._hold -= 1
+            if not self._hold and self._render_pending:
+                self._render_pending = False
+                self.render()
+
     def render(self):
+        if self._hold:
+            self._render_pending = True
+            return
         self.interactor.GetRenderWindow().Render()
 
     def close_viewer(self):

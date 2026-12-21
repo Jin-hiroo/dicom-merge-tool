@@ -1,12 +1,6 @@
-"""キャンセル可能なワーカーの基底。
+"""キャンセル可能なワーカーの基底 (QThread 上で動かす)。
 
-制約1: 重い処理をメインスレッドで動かすと UI が返ってこなくなる。
-すべての重処理はここを継承して QThread 上で実行する。
-
-重要な約束:
-  * ワーカーから Renderer / RenderWindow / Actor に触らない。
-    返すのは numpy 配列か vtkPolyData のみで、GL コンテキストには触れない。
-  * 長いループは必ず is_cancelled() を見る。
+ワーカーは Renderer / Actor に触らず numpy 配列か vtkPolyData を返す。長いループは is_cancelled() を見る。
 """
 from __future__ import annotations
 
@@ -28,11 +22,9 @@ class Worker(QtCore.QObject):
         super().__init__()
         self._cancel = False
 
-    # -- サブクラスが実装する ------------------------------------------
     def run_task(self):
         raise NotImplementedError
 
-    # -- 進捗/キャンセル -----------------------------------------------
     def is_cancelled(self) -> bool:
         return self._cancel
 
@@ -43,16 +35,13 @@ class Worker(QtCore.QObject):
     def emit_progress(self, pct: int, message: str = ""):
         self.progress.emit(int(max(0, min(100, pct))), message)
 
-    # -- エントリポイント ------------------------------------------------
     @QtCore.pyqtSlot()
     def run(self):
         try:
             result = self.run_task()
-            if self._cancel:
+            if cancelled := self._cancel:
                 self.cancelled.emit()
-                self.finished.emit(None)
-            else:
-                self.finished.emit(result)
+            self.finished.emit(None if cancelled else result)
         except Exception as exc:                        # noqa: BLE001
             self.failed.emit(f"{type(exc).__name__}: {exc}\n\n"
                              f"{traceback.format_exc(limit=6)}")
@@ -60,11 +49,7 @@ class Worker(QtCore.QObject):
 
 
 class TaskRunner(QtCore.QObject):
-    """ワーカーを QThread に載せて回すヘルパ。
-
-    1 つの TaskRunner は同時に 1 つのタスクだけを実行する。UI 側は
-    started/progress/done/failed を繋ぐだけでよい。
-    """
+    """ワーカーを QThread に載せて回す。同時に 1 つのタスクだけを実行する。"""
     progress = QtCore.pyqtSignal(int, str)
     done = QtCore.pyqtSignal(object)
     failed = QtCore.pyqtSignal(str)
@@ -75,27 +60,19 @@ class TaskRunner(QtCore.QObject):
         self._thread: QtCore.QThread | None = None
         self._worker: Worker | None = None
 
-    @property
-    def busy(self) -> bool:
-        return self._thread is not None and self._thread.isRunning()
+    busy = property(lambda self: self._thread is not None and self._thread.isRunning())
 
     def start(self, worker: Worker) -> bool:
         if self.busy:
             return False
-
         thread = QtCore.QThread()
-        # QThread の既定スタックは OpenBLAS/LAPACK の大きなフレームに耐えられず、
-        # ワーカー内で線形代数を呼ぶと SIGBUS (stack size exceeded) で落ちる。
-        # 自前コードでは inv44() で LAPACK を避けているが、numpy/scipy の別経路
-        # でも同じ罠を踏みうるので、保険としてスタックを広げておく。
+        # 既定スタックだと numpy/scipy の LAPACK 経路で SIGBUS になりうるので広げる
         thread.setStackSize(WORKER_STACK_BYTES)
         worker.moveToThread(thread)
-
         thread.started.connect(worker.run)
         worker.progress.connect(self.progress)
         worker.failed.connect(self.failed)
         worker.finished.connect(self._on_finished)
-
         self._thread, self._worker = thread, worker
         self.busy_changed.emit(True)
         thread.start()
@@ -103,8 +80,7 @@ class TaskRunner(QtCore.QObject):
 
     @QtCore.pyqtSlot(object)
     def _on_finished(self, result):
-        thread, self._thread = self._thread, None
-        worker, self._worker = self._worker, None
+        thread, worker, self._thread, self._worker = self._thread, self._worker, None, None
         if thread is not None:
             thread.quit()
             thread.wait(5000)
@@ -127,17 +103,12 @@ class TaskRunner(QtCore.QObject):
 
 
 class FunctionWorker(Worker):
-    """関数 1 つを包むだけの汎用ワーカー。
-
-    対象の関数は progress_cb / cancel_cb を受け取れること。
-    """
+    """fn(*args, progress_cb=…, cancel_cb=…, **kwargs) を呼ぶだけのワーカー。"""
 
     def __init__(self, fn, *args, **kwargs):
         super().__init__()
         self._fn, self._args, self._kwargs = fn, args, kwargs
 
     def run_task(self):
-        return self._fn(*self._args,
-                        progress_cb=self.emit_progress,
-                        cancel_cb=self.is_cancelled,
-                        **self._kwargs)
+        return self._fn(*self._args, progress_cb=self.emit_progress,
+                        cancel_cb=self.is_cancelled, **self._kwargs)
