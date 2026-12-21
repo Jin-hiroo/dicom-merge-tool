@@ -41,15 +41,23 @@ def test_preview_binning_keeps_volume_small(volumes):
 @pytest.mark.parametrize("shape, f, fill", [
     ((7, 9, 11), 2, None), ((10, 12, 9), 3, None), ((16, 16, 16), 8, None),
     ((20, 19, 18), 9, None), ((5, 40, 40), 16, None), ((128,) * 3, 128, None),
-    ((128,) * 3, 128, 2000)])
+    ((128,) * 3, 128, 2000), ((10, 20, 5), 10, None), ((10, 5, 20), 10, None),
+    ((4, 8, 2), 4, None), ((4, 2, 8), 4, None)])
 def test_downsample_matches_float_mean(shape, f, fill):
     """元の float32 平均 (z ごと) と同じ値で、大きな factor でも桁あふれしないこと。"""
     a = (np.full(shape, fill, np.int16) if fill is not None else
          np.random.default_rng(f).integers(-32768, 32768, shape, dtype=np.int16))
     cz, cy, cx = (max(n // f, 1) for n in shape)
-    want = np.stack([np.clip(a[z * f:(z + 1) * f, :cy * f, :cx * f].astype(np.float32)
-                             .reshape(-1, cy, f, cx, f).mean(axis=(0, 2, 4)),
-                             config.HU_MIN, config.HU_MAX).astype(np.int16)
-                     for z in range(cz)])
-    got = Volume(a, (1.0,) * 3, (0.0,) * 3, np.eye(3)).downsample(f).array
+    vol = Volume(a, (1.0,) * 3, (0.0,) * 3, np.eye(3))
+    want = np.empty((cz, cy, cx), np.int16)
+    for z in range(cz):
+        sl = a[z * f:(z + 1) * f, :cy * f, :cx * f].astype(np.float32)
+        try:
+            blocks = sl.reshape(sl.shape[0], cy, f, cx, f)
+        except ValueError:
+            with pytest.raises(ValueError):
+                vol.downsample(f)
+            return
+        want[z] = np.clip(blocks.mean(axis=(0, 2, 4)), config.HU_MIN, config.HU_MAX)
+    got = vol.downsample(f).array
     assert got.dtype == np.int16 and np.array_equal(got, want)

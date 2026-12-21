@@ -9,6 +9,7 @@ import datetime
 import os
 import re
 import struct
+import uuid
 from collections import deque
 from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -172,8 +173,9 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
     parts[-1] += struct.pack("<HH2sHI", 0x7FE0, 0x0010, b"OW", 0, ny * nx * 2)
 
     # 画素の変換とファイル書き込みは GIL を手放すのでスレッドに回す
-    paths: list[Path] = []
-    created: set = set()        # 消してよいのは、この呼び出しで開いたファイルだけ
+    run_id = uuid.uuid4().hex
+    paths: dict[Path, Path] = {}  # 出力先 -> 一時ファイル (スライス順)
+    created: set = set()
     pending: deque = deque()
     with ThreadPoolExecutor(_WRITERS) as pool:
         try:
@@ -195,8 +197,9 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
                 head = (b"\0" * 128 + b"DICM" + struct.pack(
                     "<HH2sHI", 0x0002, 0x0000, b"UL", 4, len(fmeta))
                     + fmeta + _fill(parts, ds))
-                paths.append(out_dir / f"IM{k + 1:05d}.dcm")
-                pending.append(pool.submit(_write_slice, paths[-1], head,
+                temp = out_dir / f".{run_id}.{k}.tmp"
+                paths[out_dir / f"IM{k + 1:05d}.dcm"] = temp
+                pending.append(pool.submit(_write_slice, temp, head,
                                            volume.array[k], threshold, created))
                 while len(pending) > 2 * _WRITERS:
                     pending.popleft().result()
@@ -208,6 +211,10 @@ def export_volume_to_dicom(volume: Volume, out_dir, series_description: str | No
                 if not pending:
                     break
                 pending.popleft().result()
+            # 全スライスが揃ってから順に置き換える。失敗時は残った一時ファイルだけ消す。
+            for path, temp in paths.items():
+                os.replace(temp, path)
+                created.remove(temp)
         except Exception:
             _abandon(pending, created)
             raise
@@ -247,7 +254,7 @@ def _fill(parts, ds) -> bytes:
 def _write_slice(path: Path, head: bytes, hu_slice, threshold, created: set) -> None:
     # 連続でないボリューム (転置など) も tobytes() と同じ C 順で書く
     pixels = np.ascontiguousarray(_stored_pixels(hu_slice, threshold))
-    with open(path, "wb") as f:
+    with open(path, "xb") as f:
         created.add(path)
         f.write(head)
         f.write(pixels)

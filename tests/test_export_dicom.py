@@ -87,16 +87,30 @@ def test_cancel_removes_partial_files(merged, tmp_path):
     calls, out = itertools.count(), tmp_path / "cancelled"     # 4 回目の問い合わせで中断
     assert export_dicom.export_volume_to_dicom(
         merged, out, cancel_cb=lambda: next(calls) >= 3) is None
-    assert list(out.glob("*.dcm")) == []
+    assert not list(out.iterdir())
 
 
 def test_cancel_while_draining(merged, tmp_path):
     """最後のスライスを渡した後の中断でも None を返し、書いたファイルを消すこと。"""
     seen, out = [], tmp_path / "late"
+    out.mkdir()
+    old = out / "IM00001.dcm"
+    old.write_bytes(b"original")
     assert export_dicom.export_volume_to_dicom(
         merged, out, progress_cb=lambda p, _: seen.append(p),
         cancel_cb=lambda: 100 in seen) is None
-    assert list(out.glob("*.dcm")) == []
+    assert list(out.iterdir()) == [old] and old.read_bytes() == b"original"
+
+
+def test_publish_failure_keeps_later_files(merged, tmp_path):
+    """先頭の書き出し先がディレクトリでも後続の既存ファイルを壊さない。"""
+    first, second = tmp_path / "IM00001.dcm", tmp_path / "IM00002.dcm"
+    first.mkdir()
+    second.write_bytes(b"original")
+    with pytest.raises((PermissionError, IsADirectoryError)):
+        export_dicom.export_volume_to_dicom(merged, tmp_path)
+    assert set(tmp_path.iterdir()) == {first, second}
+    assert first.is_dir() and second.read_bytes() == b"original"
 
 
 def test_failure_keeps_existing_files(merged, tmp_path, monkeypatch):
