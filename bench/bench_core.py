@@ -307,6 +307,29 @@ def run(data: Path, out: Path, repeat: int, only: set | None) -> None:
         export_dicom.export_volume_to_dicom(merged, thr, threshold=250)
         fps["export_dicom"]["thresholded"] = dicom_dir_fp(thr)
         shutil.rmtree(thr)
+        # UID と時刻を固定すれば、ファイルのバイト列そのものを比べられる
+        import datetime as real_dt
+        import itertools
+        counter = itertools.count(1)
+
+        class FixedClock:
+            class datetime:
+                @staticmethod
+                def now():
+                    return real_dt.datetime(2026, 1, 2, 3, 4, 5)
+        saved = export_dicom.generate_uid, export_dicom.datetime
+        export_dicom.generate_uid = lambda *a, **k: f"1.2.826.0.1.3680043.8.498.{next(counter)}"
+        export_dicom.datetime = FixedClock
+        try:
+            fixed = work / "dicom_fixed"
+            export_dicom.export_volume_to_dicom(merged, fixed, threshold=-500)
+        finally:
+            export_dicom.generate_uid, export_dicom.datetime = saved
+        h = hashlib.sha256()
+        for f in sorted(fixed.glob("*.dcm")):
+            h.update(f.read_bytes())
+        fps["export_dicom"]["bytes"] = h.hexdigest()
+        shutil.rmtree(fixed)
 
     class Entry:
         def __init__(self, title, merged_, volume, dicom_ref=None, color=None):
