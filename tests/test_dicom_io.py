@@ -36,7 +36,7 @@ def test_geometry_and_hu(volumes, phantom):
     {}, {"PixelRepresentation": 1, "BitsStored": 12}, {"PixelRepresentation": None},
     {"BitsStored": None}, {"BitsStored": 17}, {"SamplesPerPixel": None},
     {"PhotometricInterpretation": None}, {"PhotometricInterpretation": "FOO"},
-    {"NumberOfFrames": 0}])
+    {"NumberOfFrames": 0}, {"FloatPixelData": bytes(4)}, {"DoubleFloatPixelData": bytes(8)}])
 def test_pixels_follow_pydicom(phantom, edit):
     """直接読みも pixel_array と同じ値、要素が欠けていれば同じ例外になること。"""
     ds = pydicom.dcmread(dicom_io.scan_folder(phantom["folder_a"])[0].files[30][1])
