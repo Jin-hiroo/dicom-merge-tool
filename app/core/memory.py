@@ -1,8 +1,4 @@
-"""メモリ予算の見積もり。
-
-16GB ユニファイドメモリでスワップを起こさないために、重い処理の *前* に
-必要バイト数を計算し、超過するなら解像度を落とす。
-"""
+"""メモリ予算の見積もり。重い処理の前に必要バイト数を計算し、超過するなら解像度を落とす。"""
 from __future__ import annotations
 
 import math
@@ -40,13 +36,9 @@ def grid_dims(bounds: np.ndarray, spacing) -> tuple:
 
 
 def fit_spacing_to_budget(bounds: np.ndarray, spacing,
-                          budget_bytes: int = config.MAX_VOLUME_BYTES,
-                          itemsize: int = 2,
+                          budget_bytes: int = config.MAX_VOLUME_BYTES, itemsize: int = 2,
                           max_iter: int = 64) -> tuple[tuple, tuple, bool, float]:
-    """出力グリッドが予算に収まるまで spacing を一様に粗くする。
-
-    Returns (spacing, dims, was_adjusted, scale)。scale は元 spacing に対する倍率。
-    """
+    """予算に収まるまで spacing を一様に粗くし (spacing, dims, 調整したか, 倍率) を返す。"""
     spacing = np.asarray(spacing, float)
     scale = 1.0
     for _ in range(max_iter):
