@@ -15,6 +15,7 @@ import gc
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -141,9 +142,11 @@ def _strip_paths(o, data: Path):
         return [_strip_paths(v, data) for v in o]
     if isinstance(o, str) and (os.sep in o or "/" in o):
         try:
-            return Path(o).resolve().relative_to(data.resolve()).as_posix()
+            o = Path(o).resolve().relative_to(data.resolve()).as_posix()
         except ValueError:
-            return Path(o).name
+            o = Path(o).name
+        # scratch のファイル名は毎回乱数 (new_memmap) なので伏せる
+        return re.sub(r"_[0-9a-f]{10}\.raw$", "_<id>.raw", o)
     return o
 
 
@@ -355,11 +358,12 @@ def run(data: Path, out: Path, repeat: int, only: set | None) -> None:
         def restore():
             return LoadSessionWorker(sdir, scratch).run_task()
         back = bench("session_restore", restore, cleanup=rm())
-        fps["session_restore"] = {
-            "entries": [vol_fp(e["volume"]) for e in back["entries"]
-                        if e.get("volume") is not None],
-            "problems": back["problems"]}
-        del back
+        if back is not None:
+            fps["session_restore"] = {
+                "entries": [vol_fp(e["volume"]) for e in back["entries"]
+                            if e.get("volume") is not None],
+                "problems": back["problems"]}
+            del back
 
     import app
     out.write_text(json.dumps({"app": str(Path(app.__file__).parent),
