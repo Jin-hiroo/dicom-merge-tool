@@ -34,8 +34,9 @@ class SegmentPanel(QtWidgets.QGroupBox):
         self.spin.setValue(self.slider.value())
         self.spin.setSuffix(" HU")
         self.spin.setFixedWidth(92)
-        self.slider.valueChanged.connect(self._on_slider)
-        self.spin.valueChanged.connect(self._on_spin)
+        # スライダーと数値欄は互いに追従させ、動かした側の値を速報する
+        self.slider.valueChanged.connect(lambda v: self._follow(self.spin, v))
+        self.spin.valueChanged.connect(lambda v: self._follow(self.slider, v))
         thr_row.addWidget(QtWidgets.QLabel("HU 閾値"))
         thr_row.addWidget(self.slider, 1)
         thr_row.addWidget(self.spin)
@@ -55,16 +56,12 @@ class SegmentPanel(QtWidgets.QGroupBox):
         island_row.addWidget(self.island_enable)
         island_row.addWidget(self.island_size, 1)
         layout.addLayout(island_row)
-
-        self.largest_cc.setToolTip(
-            "連結成分の処理は重いため、チェックした場合のみ実行されます")
-        self.island_enable.setToolTip(
-            "連結成分の処理は重いため、チェックした場合のみ実行されます")
+        for cb in (self.largest_cc, self.island_enable):
+            cb.setToolTip("連結成分の処理は重いため、チェックした場合のみ実行されます")
 
         self.apply_btn = QtWidgets.QPushButton("再セグメント / プレビュー更新")
         self.apply_btn.clicked.connect(self.apply_requested)
         layout.addWidget(self.apply_btn)
-
         self._syncing = False
 
     # ------------------------------------------------------------------
@@ -73,19 +70,11 @@ class SegmentPanel(QtWidgets.QGroupBox):
         if value is not None:
             self.set_threshold(int(value))
 
-    def _on_slider(self, value):
+    def _follow(self, other, value):
         if self._syncing:
             return
         self._syncing = True
-        self.spin.setValue(value)
-        self._syncing = False
-        self.threshold_preview.emit(int(value))
-
-    def _on_spin(self, value):
-        if self._syncing:
-            return
-        self._syncing = True
-        self.slider.setValue(value)
+        other.setValue(value)
         self._syncing = False
         self.threshold_preview.emit(int(value))
 

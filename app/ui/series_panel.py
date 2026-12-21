@@ -9,38 +9,32 @@ from app import config
 from app.core.memory import human
 
 ROLE_NONE, ROLE_FIXED, ROLE_MOVING = "", "fixed", "moving"
-# 役割とは別枠。Fixed/Moving を割り当てずに単体で 3D 確認するための表示。
+# 役割とは別枠。Fixed/Moving を割り当てずに単体で 3D 確認するための表示
 PREVIEW_KEY = "preview"
-
-# 色を指定していないシリーズが、表示スロットごとに使う既定色。
-DEFAULT_COLORS = {
-    ROLE_FIXED: config.COLOR_FIXED,
-    ROLE_MOVING: config.COLOR_MOVING,
-    PREVIEW_KEY: config.COLOR_PREVIEW,
-}
+# 色を指定していないシリーズが、表示スロットごとに使う既定色
+DEFAULT_COLORS = {ROLE_FIXED: config.COLOR_FIXED, ROLE_MOVING: config.COLOR_MOVING,
+                  PREVIEW_KEY: config.COLOR_PREVIEW}
+INFO_STYLE = ("background:#1a1d24; border:1px solid #2a2d35; border-radius:4px;"
+              "padding:6px; color:#c8cedb; font-size:11px;")
 
 
 def display_key(entry, preview_entry=None) -> str:
     """その行が今どの表示スロットで出ているか。どこにも出ていなければ ""。
 
-    プレビューは独立したモードになり「どの行を見ているか」はパネル側が持つので、
-    entry 単体では判定できない。現在プレビュー中の行を渡してもらう。
+    プレビュー対象を役割より優先する (プレビューモードでは役割に関わらずプレビュー
+    スロットで描く)。位置合わせモードでは preview_entry が None なので役割に落ちる。
     """
     if entry is None:
         return ""
-    # プレビュー対象を役割より優先する。プレビューモードでは役割の有無に関わらず
-    # プレビュースロットで描画されるため。位置合わせモードでは preview_entry が
-    # None になるので、そのときは役割に落ちる。
     if preview_entry is not None and entry is preview_entry:
         return PREVIEW_KEY
     return entry.role or ""
 
 
 def color_for_key(entry, key: str) -> tuple:
-    """表示キーに使う色。シリーズに指定色があればそれを優先する。
+    """表示キーに使う色。指定色を優先し、なければ役割ごとの既定色。
 
-    未指定なら役割ごとの既定色に落ちる。どのスロットにも出ていない行は
-    「表示したときに役割の色になる」という意味でニュートラルな灰を返す。
+    どのスロットにも出ていない行はニュートラルな灰を返す。
     """
     if entry is not None and entry.color:
         return tuple(entry.color)
@@ -48,20 +42,12 @@ def color_for_key(entry, key: str) -> tuple:
 
 
 def normalize_color(value) -> tuple | None:
-    """セッション JSON 由来の色を (r,g,b) float へ正規化する。
-
-    手で編集されたマニフェストでも落ちないよう、壊れていれば None
-    (= 既定色) として扱う。
-    """
-    if value is None:
-        return None
+    """セッション JSON 由来の色を (r,g,b) float へ。壊れていれば None (既定色)。"""
     try:
         rgb = [float(v) for v in value]
     except (TypeError, ValueError):
         return None
-    if len(rgb) != 3:
-        return None
-    return tuple(min(max(c, 0.0), 1.0) for c in rgb)
+    return tuple(min(max(c, 0.0), 1.0) for c in rgb) if len(rgb) == 3 else None
 
 
 def color_icon(color, size: int = 12) -> QtGui.QIcon:
@@ -83,11 +69,10 @@ class SeriesEntry:
     volume: object = None        # Volume (読込済みなら)
     merged: bool = False
     role: str = ROLE_NONE
-    # 3D の表示色 (r,g,b) 0.0-1.0。None なら表示スロットごとの既定色を使う。
-    color: tuple | None = None
+    color: tuple | None = None   # 3D の表示色 (r,g,b) 0-1。None なら表示スロットの既定色
     meta: dict = field(default_factory=dict)
-    # セッション復元用: 元 DICOM の在り処 ({"folder":…, "series_uid":…})。
-    # 元シリーズは数 GB になりうるのでセッションには実体を持たず、ここから読み直す。
+    # セッション復元用の元 DICOM の在り処 ({"folder":…, "series_uid":…})。
+    # 元シリーズは数 GB になりうるのでセッションには実体を持たず、ここから読み直す
     dicom_ref: dict | None = None
 
     @property
@@ -127,13 +112,12 @@ class SeriesPanel(QtWidgets.QGroupBox):
         self.entries: list[SeriesEntry] = []
         self._preview_entry = None   # プレビューモードで表示中の行
         self._refreshing = False     # refresh() の中で行を選び直している間
-        # 一覧を変えたあとの refresh() で「選択が変わったか」を比べる相手。
-        # 行を抜いたあとでは currentRow が別のシリーズを指すので、抜く前に控える。
+        # refresh() で「選択が変わったか」を比べる相手。行を抜いたあとでは
+        # currentRow が別のシリーズを指すので、抜く前に控える
         self._selected_before = _UNSET
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setSpacing(6)
-
         self.add_btn = QtWidgets.QPushButton("DICOM フォルダを追加…")
         self.add_btn.clicked.connect(self.add_folder_requested)
         layout.addWidget(self.add_btn)
@@ -150,15 +134,12 @@ class SeriesPanel(QtWidgets.QGroupBox):
 
         self.detail = QtWidgets.QLabel("—")
         self.detail.setWordWrap(True)
-        self.detail.setStyleSheet(
-            "background:#1a1d24; border:1px solid #2a2d35; border-radius:4px;"
-            "padding:6px; color:#c8cedb; font-size:11px;")
+        self.detail.setStyleSheet(INFO_STYLE)
         self.detail.setMinimumHeight(74)
         layout.addWidget(self.detail)
 
         self.load_btn = QtWidgets.QPushButton("読み込む")
-        self.load_btn.clicked.connect(
-            lambda: self.load_requested.emit(self.list.currentRow()))
+        self.load_btn.clicked.connect(lambda: self.load_requested.emit(self.list.currentRow()))
         layout.addWidget(self.load_btn)
 
         self.color_btn = QtWidgets.QPushButton("表示色…")
@@ -167,7 +148,6 @@ class SeriesPanel(QtWidgets.QGroupBox):
             "Fixed / Moving / プレビューのどれで表示されても、この色が使われる。")
         self.color_btn.clicked.connect(self._choose_color)
         layout.addWidget(self.color_btn)
-
 
         role_row = QtWidgets.QHBoxLayout()
         self.fixed_btn = QtWidgets.QPushButton("Fixed に設定")
@@ -186,13 +166,11 @@ class SeriesPanel(QtWidgets.QGroupBox):
         self.remove_btn.clicked.connect(
             lambda: self.remove_requested.emit(self.list.currentRow()))
         layout.addWidget(self.remove_btn)
-
         self._refresh_buttons()
 
     # ------------------------------------------------------------------
     def add_entries(self, entries):
-        for e in entries:
-            self.entries.append(e)
+        self.entries.extend(entries)
         self.refresh()
         if self.entries:
             self.list.setCurrentRow(len(self.entries) - 1)
@@ -204,18 +182,13 @@ class SeriesPanel(QtWidgets.QGroupBox):
             self.refresh()
 
     def entry(self, index: int) -> SeriesEntry | None:
-        if 0 <= index < len(self.entries):
-            return self.entries[index]
-        return None
+        return self.entries[index] if 0 <= index < len(self.entries) else None
 
     def current_entry(self) -> SeriesEntry | None:
         return self.entry(self.list.currentRow())
 
     def by_role(self, role: str) -> SeriesEntry | None:
-        for e in self.entries:
-            if e.role == role:
-                return e
-        return None
+        return next((e for e in self.entries if e.role == role), None)
 
     def display_key(self, entry) -> str:
         """その行が今どの表示スロットで出ているか (プレビュー対象を加味する)。"""
@@ -223,15 +196,13 @@ class SeriesPanel(QtWidgets.QGroupBox):
 
     def set_preview_entry(self, entry):
         """プレビューモードで表示中の行。色見本の解決に使う。"""
-        if entry is self._preview_entry:
-            return
-        self._preview_entry = entry
-        self.refresh()
+        if entry is not self._preview_entry:
+            self._preview_entry = entry
+            self.refresh()
 
     def refresh(self):
         row = self.list.currentRow()
-        before = self._selected_before
-        self._selected_before = _UNSET
+        before, self._selected_before = self._selected_before, _UNSET
         if before is _UNSET:
             before = self.current_entry()
         self._refreshing = True
@@ -239,10 +210,8 @@ class SeriesPanel(QtWidgets.QGroupBox):
             self._rebuild_list(row)
         finally:
             self._refreshing = False
-        # 色や役割を変えただけの描き直しでは選択は変わっていない。そこで
-        # selection_changed を出すと、プレビュー中は同じシリーズのメッシュ化
-        # (不要領域の除去を含む重い処理) がもう一度走ってしまう。
-        # 選ばれているシリーズが本当に変わったときだけ知らせる。
+        # 色や役割を変えただけの描き直しで selection_changed を出すと、プレビュー中は
+        # 同じシリーズのメッシュ化 (重い) がもう一度走る。本当に変わったときだけ知らせる
         current = self.list.currentRow()
         if self.entry(current) is before:
             self._update_selection_info(current)
@@ -269,22 +238,20 @@ class SeriesPanel(QtWidgets.QGroupBox):
     # ------------------------------------------------------------------
     def _assign(self, role: str):
         entry = self.current_entry()
-        if entry is None or not entry.loaded:
-            return
-        if entry.role == role:
+        if entry is None or not entry.loaded or entry.role == role:
             return          # 冪等: 既にその役割ならなにもしない (解除は専用ボタン)
         for e in self.entries:
             if e is not entry and e.role == role:
                 e.role = ROLE_NONE
-        entry.role = role
-        self.refresh()
-        self.roles_changed.emit()
+        self._set_role(entry, role)
 
     def _clear_role(self):
         entry = self.current_entry()
-        if entry is None or not entry.role:
-            return
-        entry.role = ROLE_NONE
+        if entry is not None and entry.role:
+            self._set_role(entry, ROLE_NONE)
+
+    def _set_role(self, entry, role: str):
+        entry.role = role
         self.refresh()
         self.roles_changed.emit()
 
@@ -293,24 +260,20 @@ class SeriesPanel(QtWidgets.QGroupBox):
         entry = self.current_entry()
         if entry is None:
             return
-        current = color_for_key(entry, self.display_key(entry))
-
         menu = QtWidgets.QMenu(self)
         for name, rgb in config.SERIES_COLOR_PRESETS:
-            act = menu.addAction(color_icon(rgb, 14), name)
-            act.setData(tuple(rgb))
+            menu.addAction(color_icon(rgb, 14), name).setData(tuple(rgb))
         menu.addSeparator()
         custom_act = menu.addAction("その他の色…")
         reset_act = menu.addAction("既定に戻す")
         reset_act.setEnabled(entry.color is not None)
-
-        chosen = menu.exec_(self.color_btn.mapToGlobal(
-            QtCore.QPoint(0, self.color_btn.height())))
+        chosen = menu.exec_(self.color_btn.mapToGlobal(QtCore.QPoint(0, self.color_btn.height())))
         if chosen is None:
             return
         if chosen is reset_act:
             self._apply_color(None)
         elif chosen is custom_act:
+            current = color_for_key(entry, self.display_key(entry))
             c = QtWidgets.QColorDialog.getColor(
                 QtGui.QColor.fromRgbF(*current), self, "表示色を選択")
             if c.isValid():
@@ -330,9 +293,8 @@ class SeriesPanel(QtWidgets.QGroupBox):
 
     def _on_selection(self, row: int):
         self._update_selection_info(row)
-        if self._refreshing:
-            return      # refresh() が最後に、変わったときだけ知らせる
-        self.selection_changed.emit(row)
+        if not self._refreshing:     # refresh() 中は最後に、変わったときだけ知らせる
+            self.selection_changed.emit(row)
 
     def _update_selection_info(self, row: int):
         entry = self.entry(row)
@@ -350,16 +312,12 @@ class SeriesPanel(QtWidgets.QGroupBox):
         has = entry is not None
         loaded = bool(entry and entry.loaded)
         self.load_btn.setEnabled(has and not loaded and entry.info is not None)
+        self.load_btn.setText("読み込み済み" if loaded else "読み込む")
         self.fixed_btn.setEnabled(loaded)
         self.moving_btn.setEnabled(loaded)
         self.remove_btn.setEnabled(has)
         self.clear_role_btn.setEnabled(bool(entry and entry.role))
         # 色は未読込でも先に決めておける (表示したときに効く)
         self.color_btn.setEnabled(has)
-        self.color_btn.setIcon(
-            color_icon(color_for_key(entry, self.display_key(entry)), 14)
-            if has else QtGui.QIcon())
-        if loaded:
-            self.load_btn.setText("読み込み済み")
-        else:
-            self.load_btn.setText("読み込む")
+        self.color_btn.setIcon(color_icon(color_for_key(entry, self.display_key(entry)), 14)
+                               if has else QtGui.QIcon())

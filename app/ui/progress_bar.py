@@ -15,28 +15,20 @@ class ProgressBar(QtWidgets.QWidget):
         super().__init__(parent)
         row = QtWidgets.QHBoxLayout(self)
         row.setContentsMargins(8, 4, 8, 4)
-
         self.bar = QtWidgets.QProgressBar()
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(14)
-        self.bar.setFixedWidth(220)
-
+        self.bar.setFixedSize(220, 14)
         self.label = QtWidgets.QLabel("準備完了")
         self.label.setStyleSheet("color:#c8cedb;")
-
-        # 重なり誤差はボタンを押しながら見るものなので、スクロールで隠れない
-        # フッターに常時表示する。
+        # 重なり誤差はボタンを押しながら見るものなので、スクロールで隠れないフッターに出す
         self.metric = QtWidgets.QLabel("")
-        self.metric.setStyleSheet(
-            "color:#7fd4a0; font-weight:600; padding:0 10px;")
-
+        self.metric.setStyleSheet("color:#7fd4a0; font-weight:600; padding:0 10px;")
         self.cancel_btn = QtWidgets.QPushButton("キャンセル")
         self.cancel_btn.setFixedWidth(100)
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_requested)
-
         row.addWidget(self.bar)
         row.addWidget(self.label, 1)
         row.addWidget(self.metric, 0)
