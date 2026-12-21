@@ -148,6 +148,25 @@ def test_interrupt_while_publishing_restores_files(merged, tmp_path, monkeypatch
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == old
 
 
+def test_interrupt_while_restoring_finishes_rollback(merged, tmp_path, monkeypatch):
+    """戻している最中に割り込まれても、全部戻してから割り込みを伝えること。"""
+    old = _existing(tmp_path, ("IM00001.dcm", "IM00002.dcm"))
+    (tmp_path / "IM00003.dcm").mkdir()                   # 3 枚目で置き換えに失敗させる
+    replace = export_dicom.os.replace
+
+    def flaky(src, dst):
+        replace(src, dst)
+        if str(src).endswith(".1.bak"):                  # 2 枚目を戻した直後に Ctrl-C
+            raise KeyboardInterrupt
+    monkeypatch.setattr(export_dicom.os, "replace", flaky)
+    with pytest.raises(KeyboardInterrupt):
+        export_dicom.export_volume_to_dicom(merged, tmp_path)
+    monkeypatch.undo()
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == old
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "IM00001.dcm", "IM00002.dcm", "IM00003.dcm"]
+
+
 @pytest.mark.parametrize("names", [("IM00001.dcm", "IM00003.dcm"), ("IM00003.dcm",)])
 def test_publish_failure_midway_restores_files(merged, tmp_path, names):
     """途中の書き出し先で失敗しても、先に置いた分を消して元のファイルを戻すこと。"""
