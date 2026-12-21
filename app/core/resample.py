@@ -16,92 +16,59 @@ from vtkmodules.util import numpy_support
 
 from app import config
 from app.core import blend as blend_mod
+from app.core.dicom_io import PATIENT_STUDY_FIELDS
 from app.core.memory import fit_spacing_to_budget, human, volume_bytes
 from app.core.transform import inv44
 from app.core.volume import Volume, new_memmap
 
 
-# ----------------------------------------------------------------------
-def _plain_image(volume: Volume):
-    """origin=0 / 単位方向の vtkImageData を作る。
+class Sampler:
+    """1 つのボリュームを出力グリッドへ線形補間で取り出す。
 
     vtkImageReslice の DirectionMatrix 対応はバージョン差があるため頼らず、
-    ボリュームの真のアフィンはリサンプル変換側へ折り込む。
+    origin=0 / 単位方向の画像を使い、真のアフィンは行列側へ折り込む。
+    有効領域 (入力の内側) は reslice が出すステンシルから得る。全 255 の
+    ボリュームを別に補間して判定するのと同じ結果で、補間は半分で済む。
     """
-    arr = np.ascontiguousarray(volume.array)
-    img = vtk.vtkImageData()
-    nx, ny, nz = volume.shape_xyz
-    img.SetDimensions(nx, ny, nz)
-    img.SetSpacing(*[float(s) for s in volume.spacing])
-    img.SetOrigin(0.0, 0.0, 0.0)
-    va = numpy_support.numpy_to_vtk(arr.ravel(order="C"), deep=0,
-                                    array_type=vtk.VTK_SHORT)
-    va.SetName("HU")
-    img.GetPointData().SetScalars(va)
-    img._numpy_ref = arr        # noqa: SLF001
-    img._vtk_arr_ref = va       # noqa: SLF001
-    return img
 
-
-def _ones_image(volume: Volume):
-    """有効領域判定用の uint8 全 1 ボリューム。"""
-    nx, ny, nz = volume.shape_xyz
-    ones = np.full((nz, ny, nx), 255, dtype=np.uint8)
-    img = vtk.vtkImageData()
-    img.SetDimensions(nx, ny, nz)
-    img.SetSpacing(*[float(s) for s in volume.spacing])
-    img.SetOrigin(0.0, 0.0, 0.0)
-    va = numpy_support.numpy_to_vtk(ones.ravel(order="C"), deep=0,
-                                    array_type=vtk.VTK_UNSIGNED_CHAR)
-    va.SetName("valid")
-    img.GetPointData().SetScalars(va)
-    img._numpy_ref = ones       # noqa: SLF001
-    img._vtk_arr_ref = va       # noqa: SLF001
-    return img
-
-
-def _reslice_matrix(volume: Volume, world_transform: np.ndarray | None) -> vtk.vtkMatrix4x4:
-    """出力世界座標 → 入力 vtkImageData 座標 の 4x4。
-
-        p(出力世界) → T^-1 で元の患者座標へ戻す → A^-1 でボクセル添字へ
-        → spacing 倍して origin=0 の入力画像座標へ
-    """
-    a_inv = inv44(volume.affine)
-    scale = np.eye(4)
-    scale[:3, :3] = np.diag([float(s) for s in volume.spacing])
-    m = scale @ a_inv
-    if world_transform is not None:
-        m = m @ inv44(world_transform)
-
-    mat = vtk.vtkMatrix4x4()
-    for r in range(4):
-        for c in range(4):
-            mat.SetElement(r, c, float(m[r, c]))
-    return mat
-
-
-def _make_reslicer(image, matrix, grid, interpolate: str, background: float):
-    r = vtk.vtkImageReslice()
-    r.SetInputData(image)
-    r.SetResliceAxes(matrix)
-    r.SetOutputOrigin(*[float(v) for v in grid["origin"]])
-    r.SetOutputSpacing(*[float(v) for v in grid["spacing"]])
-    r.SetBackgroundLevel(float(background))
-    if interpolate == "linear":
+    def __init__(self, volume: Volume, grid: dict,
+                 world_transform: np.ndarray | None = None, plane: np.ndarray | None = None):
+        # 出力世界座標 → T^-1 で元の患者座標 → A^-1 でボクセル添字 → spacing 倍
+        m = np.diag([*map(float, volume.spacing), 1.0]) @ inv44(volume.affine)
+        if world_transform is not None:
+            m = m @ inv44(world_transform)
+        if plane is not None:
+            m = m @ plane
+        mat = vtk.vtkMatrix4x4()
+        mat.DeepCopy(m.ravel())
+        self.grid = grid
+        self.reslice = r = vtk.vtkImageReslice()
+        r.SetInputData(volume.to_vtk(plain=True))
+        r.SetResliceAxes(mat)
+        r.SetOutputOrigin(*[float(v) for v in grid["origin"]])
+        r.SetOutputSpacing(*[float(v) for v in grid["spacing"]])
+        r.SetBackgroundLevel(float(config.AIR_HU))
         r.SetInterpolationModeToLinear()
-    else:
-        r.SetInterpolationModeToNearestNeighbor()
-    r.AutoCropOutputOff()
-    return r
+        r.AutoCropOutputOff()
+        r.GenerateStencilOutputOn()
 
-
-def _slab_to_numpy(reslicer, grid, z0: int, z1: int, dtype) -> np.ndarray:
-    nx, ny, _ = grid["dims"]
-    reslicer.SetOutputExtent(0, nx - 1, 0, ny - 1, z0, z1)
-    reslicer.Update()
-    out = reslicer.GetOutput()
-    arr = numpy_support.vtk_to_numpy(out.GetPointData().GetScalars())
-    return arr.reshape(z1 - z0 + 1, ny, nx).astype(dtype, copy=False)
+    def slab(self, z0: int, z1: int) -> tuple[np.ndarray, np.ndarray]:
+        """出力 z0..z1 (両端含む) の (HU 値 int16, 有効マスク bool)。"""
+        nx, ny, _ = self.grid["dims"]
+        shape = (z1 - z0 + 1, ny, nx)
+        self.reslice.SetOutputExtent(0, nx - 1, 0, ny - 1, z0, z1)
+        self.reslice.Update()
+        vals = numpy_support.vtk_to_numpy(
+            self.reslice.GetOutput().GetPointData().GetScalars()).reshape(shape)
+        # ステンシルの読み出しは毎回作り直す (使い回すと前回の範囲が残る)
+        s2i = vtk.vtkImageStencilToImage()
+        s2i.SetInputData(self.reslice.GetStencilOutput())
+        s2i.SetInsideValue(1)
+        s2i.SetOutsideValue(0)
+        s2i.SetOutputScalarTypeToUnsignedChar()
+        s2i.Update()
+        mask = numpy_support.vtk_to_numpy(s2i.GetOutput().GetPointData().GetScalars())
+        return vals, mask.reshape(shape).view(bool)
 
 
 # ----------------------------------------------------------------------
@@ -122,7 +89,6 @@ def compute_output_grid(fixed: Volume, moving: Volume,
     else:
         spacing = np.minimum(np.asarray(fixed.spacing, float),
                              np.asarray(moving.spacing, float))
-
     spacing, dims, adjusted, scale = fit_spacing_to_budget(
         bounds, spacing, budget_bytes=budget_bytes, itemsize=2)
 
@@ -131,7 +97,6 @@ def compute_output_grid(fixed: Volume, moving: Volume,
         note = (f"メモリ上限のため出力解像度を "
                 f"({spacing[0]:.3f}, {spacing[1]:.3f}, {spacing[2]:.3f}) mm "
                 f"に調整しました (元の {scale:.2f} 倍)")
-
     return {
         "origin": tuple(float(v) for v in bounds[0]),
         "spacing": tuple(float(v) for v in spacing),
@@ -167,31 +132,17 @@ def merge_volumes(fixed: Volume, moving: Volume,
     grid = compute_output_grid(fixed, moving, transform,
                                spacing_override=spacing_override)
     nx, ny, nz = grid["dims"]
-
     if progress_cb:
         progress_cb(0, f"出力グリッド: {describe_grid(grid)}")
 
-    fixed_img, fixed_ones = _plain_image(fixed), _ones_image(fixed)
-    moving_img, moving_ones = _plain_image(moving), _ones_image(moving)
-
-    m_fixed = _reslice_matrix(fixed, None)
-    m_moving = _reslice_matrix(moving, transform)
-
-    r_f = _make_reslicer(fixed_img, m_fixed, grid, "linear", config.AIR_HU)
-    r_fm = _make_reslicer(fixed_ones, m_fixed, grid, "linear", 0)
-    r_m = _make_reslicer(moving_img, m_moving, grid, "linear", config.AIR_HU)
-    r_mm = _make_reslicer(moving_ones, m_moving, grid, "linear", 0)
-
+    sample_a = Sampler(fixed, grid)
+    sample_b = Sampler(moving, grid, transform)
     # feather 用の 1 次元 ramp を継ぎ目の軸に沿って用意する
     axis, lo, hi, a_first = blend_mod.seam_axis(grid["fixed_bounds"],
                                                 grid["moving_bounds"])
-    origin = np.asarray(grid["origin"], float)
-    spacing = np.asarray(grid["spacing"], float)
-
     out, path = new_memmap((nz, ny, nx), scratch_dir, prefix="merged")
     slab = max(1, int(config.RESLICE_SLAB_SLICES))
     cancelled = False
-
     try:
         for z0 in range(0, nz, slab):
             if cancel_cb and cancel_cb():
@@ -201,90 +152,53 @@ def merge_volumes(fixed: Volume, moving: Volume,
             if progress_cb:
                 progress_cb(int(z0 / max(nz, 1) * 100),
                             f"ボリュームを融合中… {z0}/{nz} スライス")
-
-            a_vals = _slab_to_numpy(r_f, grid, z0, z1, np.int16)
-            a_mask = _slab_to_numpy(r_fm, grid, z0, z1, np.uint8) >= 250
-            b_vals = _slab_to_numpy(r_m, grid, z0, z1, np.int16)
-            b_mask = _slab_to_numpy(r_mm, grid, z0, z1, np.uint8) >= 250
-
             weights = None
             if mode == blend_mod.MODE_FEATHER:
-                weights = _slab_weights(axis, lo, hi, a_first, origin, spacing,
-                                        z0, z1, ny, nx)
-
-            out[z0:z1 + 1] = blend_mod.blend_slab(a_vals, a_mask, b_vals, b_mask,
-                                                  mode=mode, weights_b=weights)
+                weights = _slab_weights(axis, lo, hi, a_first, grid, z0, z1)
+            blend_mod.blend_slab(*sample_a.slab(z0, z1), *sample_b.slab(z0, z1),
+                                 mode=mode, weights_b=weights, out=out[z0:z1 + 1])
         out.flush()
     except Exception:
         del out
         Path(path).unlink(missing_ok=True)
         raise
 
-    info = {
-        "grid": grid,
-        "seam_axis": "xyz"[axis],
-        "overlap_mm": max(0.0, hi - lo),
-        "note": grid["note"],
-    }
-
+    info = {"grid": grid, "seam_axis": "xyz"[axis],
+            "overlap_mm": max(0.0, hi - lo), "note": grid["note"]}
     if cancelled:
         del out
         Path(path).unlink(missing_ok=True)
         return None, info
-
     if progress_cb:
         progress_cb(100, "融合が完了しました")
 
-    merged = Volume(
-        array=out,
-        spacing=grid["spacing"],
-        origin=grid["origin"],
-        direction=np.eye(3),
-        name=name or f"{fixed.name} + {moving.name}",
-        meta=_merged_meta(fixed, moving, mode, info),
-        path=Path(path),
-    )
-    return merged, info
-
-
-# 結合を重ねても患者・検査の同一性が失われないよう Fixed 側から引き継ぐ。
-# DICOM 書き出しのときにここが空だと、別患者のデータに見えてしまう。
-_INHERITED_META = ("patient_id", "patient_name", "patient_birth_date",
-                   "patient_sex", "study_uid", "study_date", "study_time",
-                   "study_id", "study_description", "accession_number")
-
-
-def _merged_meta(fixed: Volume, moving: Volume, mode: str, info: dict) -> dict:
-    meta = {k: fixed.meta.get(k) or moving.meta.get(k, "")
-            for k in _INHERITED_META}
-    sources = list(fixed.meta.get("source_names", [fixed.name]))
-    sources += list(moving.meta.get("source_names", [moving.name]))
+    # 結合を重ねても患者・検査の同一性が失われないよう Fixed 側から引き継ぐ。
+    # DICOM 書き出しのときにここが空だと、別患者のデータに見えてしまう。
+    meta = {k: fixed.meta.get(k) or moving.meta.get(k, "") for k in PATIENT_STUDY_FIELDS}
     meta.update({
         "merged_from": [fixed.name, moving.name],
-        "source_names": sources,
+        "source_names": (list(fixed.meta.get("source_names", [fixed.name]))
+                         + list(moving.meta.get("source_names", [moving.name]))),
         "blend_mode": mode,
         "overlap_mm": info["overlap_mm"],
         "seam_axis": info["seam_axis"],
     })
-    return meta
+    merged = Volume(array=out, spacing=grid["spacing"], origin=grid["origin"],
+                    direction=np.eye(3), name=name or f"{fixed.name} + {moving.name}",
+                    meta=meta, path=Path(path))
+    return merged, info
 
 
 def _slab_weights(axis: int, lo: float, hi: float, a_first: bool,
-                  origin: np.ndarray, spacing: np.ndarray,
-                  z0: int, z1: int, ny: int, nx: int) -> np.ndarray:
-    """スラブ内の各ボクセルに対する B の重み (nz_slab, ny, nx)。"""
-    nzs = z1 - z0 + 1
-    if axis == 2:
-        coords = origin[2] + spacing[2] * np.arange(z0, z1 + 1, dtype=np.float32)
-        w = blend_mod.feather_weights(coords, lo, hi, a_first)
-        return np.broadcast_to(w[:, None, None], (nzs, ny, nx))
-    if axis == 1:
-        coords = origin[1] + spacing[1] * np.arange(ny, dtype=np.float32)
-        w = blend_mod.feather_weights(coords, lo, hi, a_first)
-        return np.broadcast_to(w[None, :, None], (nzs, ny, nx))
-    coords = origin[0] + spacing[0] * np.arange(nx, dtype=np.float32)
-    w = blend_mod.feather_weights(coords, lo, hi, a_first)
-    return np.broadcast_to(w[None, None, :], (nzs, ny, nx))
+                  grid: dict, z0: int, z1: int) -> np.ndarray:
+    """スラブ内の各ボクセルに対する B の重み。(nz, ny, nx) へ放送できる形で返す。"""
+    n = (z1 + 1 - z0, grid["dims"][1], grid["dims"][0])[2 - axis]
+    start = z0 if axis == 2 else 0
+    coords = (np.asarray(grid["origin"], float)[axis] + np.asarray(grid["spacing"], float)[axis]
+              * np.arange(start, start + n, dtype=np.float32))
+    shape = [1, 1, 1]
+    shape[2 - axis] = n
+    return blend_mod.feather_weights(coords, lo, hi, a_first).reshape(shape)
 
 
 # ----------------------------------------------------------------------
@@ -296,17 +210,6 @@ _PLANE_AXES = {
     1: (0, 2, 1),   # coronal : u=x, v=z, w=y
     0: (1, 2, 0),   # sagittal: u=y, v=z, w=x
 }
-
-
-def _plane_matrix(axis: int) -> np.ndarray:
-    """スライス空間 (u,v,w) → 世界 (x,y,z) の 4x4。"""
-    au, av, aw = _PLANE_AXES[axis]
-    p = np.zeros((4, 4))
-    p[au, 0] = 1.0
-    p[av, 1] = 1.0
-    p[aw, 2] = 1.0
-    p[3, 3] = 1.0
-    return p
 
 
 def plane_extent(bounds: np.ndarray, axis: int) -> tuple:
@@ -326,30 +229,11 @@ def sample_plane(volume: Volume, axis: int, position: float,
     min_u, max_u, min_v, max_v = plane_extent(bounds, axis)
     su = (max_u - min_u) / max(width - 1, 1)
     sv = (max_v - min_v) / max(height - 1, 1)
-    su = su if su > 0 else 1.0
-    sv = sv if sv > 0 else 1.0
-
-    p = _plane_matrix(axis)
-    a_inv = inv44(volume.affine)
-    scale = np.eye(4)
-    scale[:3, :3] = np.diag([float(s) for s in volume.spacing])
-    m = scale @ a_inv
-    if world_transform is not None:
-        m = m @ inv44(world_transform)
-    m = m @ p
-
-    mat = vtk.vtkMatrix4x4()
-    for r in range(4):
-        for c in range(4):
-            mat.SetElement(r, c, float(m[r, c]))
-
+    # スライス空間 (u,v,w) → 世界 (x,y,z) の置換行列
+    plane = np.zeros((4, 4))
+    plane[list(_PLANE_AXES[axis]) + [3], [0, 1, 2, 3]] = 1.0
     grid = {"origin": (min_u, min_v, float(position)),
-            "spacing": (su, sv, 1.0),
+            "spacing": (su if su > 0 else 1.0, sv if sv > 0 else 1.0, 1.0),
             "dims": (width, height, 1)}
-
-    r_val = _make_reslicer(_plain_image(volume), mat, grid, "linear", config.AIR_HU)
-    r_msk = _make_reslicer(_ones_image(volume), mat, grid, "linear", 0)
-
-    vals = _slab_to_numpy(r_val, grid, 0, 0, np.int16)[0]
-    mask = _slab_to_numpy(r_msk, grid, 0, 0, np.uint8)[0] >= 250
-    return vals, mask
+    vals, mask = Sampler(volume, grid, world_transform, plane).slab(0, 0)
+    return vals[0], mask[0]
