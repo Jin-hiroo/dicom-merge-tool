@@ -89,6 +89,15 @@ def test_cancel_removes_partial_files(merged, tmp_path):
     assert list(out.glob("*.dcm")) == []
 
 
+def test_cancel_while_draining(merged, tmp_path):
+    """最後のスライスを渡した後の中断でも None を返し、書いたファイルを消すこと。"""
+    seen, out = [], tmp_path / "late"
+    assert export_dicom.export_volume_to_dicom(
+        merged, out, progress_cb=lambda p, _: seen.append(p),
+        cancel_cb=lambda: 100 in seen) is None
+    assert list(out.glob("*.dcm")) == []
+
+
 def test_failure_keeps_existing_files(merged, tmp_path, monkeypatch):
     """書き出しに失敗しても、この呼び出しが開いていない既存ファイルは消さないこと。"""
     old = {tmp_path / n: n.encode() for n in ("IM00001.dcm", "IM00002.dcm", "keep.txt")}
