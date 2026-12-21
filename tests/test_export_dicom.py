@@ -89,6 +89,17 @@ def test_cancel_removes_partial_files(merged, tmp_path):
     assert list(out.glob("*.dcm")) == []
 
 
+def test_failure_keeps_existing_files(merged, tmp_path, monkeypatch):
+    """書き出しに失敗しても、この呼び出しが開いていない既存ファイルは消さないこと。"""
+    old = {tmp_path / n: n.encode() for n in ("IM00001.dcm", "IM00002.dcm", "keep.txt")}
+    for p, data in old.items():
+        p.write_bytes(data)
+    monkeypatch.setattr(export_dicom, "_stored_pixels", lambda *_: 1 / 0)    # 画素の変換で失敗
+    with pytest.raises(ZeroDivisionError):
+        export_dicom.export_volume_to_dicom(merged, tmp_path)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == old
+
+
 def test_folder_naming(merged, volumes, tmp_path):
     a = export_dicom.unique_dir(tmp_path, "series")
     b = export_dicom.unique_dir(tmp_path, "series")
